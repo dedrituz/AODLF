@@ -106,7 +106,7 @@ TIMEOUT_CLOUD_SECONDS = 30   # 30 seconds for cloud providers
 # Context & routing defaults
 DEFAULT_MAX_CONTEXT_TOKENS = 8192
 CONTEXT_COMPACT_THRESHOLD_RATIO = 0.70  # Compact when context hits 70% of limit
-TEXT_DENSITY_OCR_THRESHOLD = 0.30       # Text density ratio threshold (>30% -> OCR)
+TEXT_DENSITY_OCR_THRESHOLD = 0.15       # Text density ratio threshold (>30% -> OCR)
 DEFAULT_SYSTEM_PROMPT = "do not use markdown in your response."
 
 # Directory configurations

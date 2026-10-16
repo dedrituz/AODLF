@@ -18,6 +18,7 @@ class BackgroundIntelligence:
         user_prompt: str,
         assistant_response: str
     ) -> List[str]:
+
         """
         Generates 3 to 4 relevant follow-up questions based on the dialogue turn.
         """

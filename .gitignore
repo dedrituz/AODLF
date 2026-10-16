@@ -2,3 +2,8 @@ proj-idea/*
 .obsidian/*
 IDEA.md
 implementation_tracker.md
+.env
+Mid-Semester Presentation/*
+.vscode/*
+**/__pycache__/
+**.pyc

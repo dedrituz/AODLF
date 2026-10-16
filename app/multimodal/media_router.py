@@ -21,6 +21,7 @@ class MediaRoutingResult:
     reason: str
     extracted_text: Optional[str] = None
     needs_vision_model: bool = False
+    engine_name: Optional[str] = None
 
 
 class MediaRouter:
@@ -82,14 +83,15 @@ class MediaRouter:
         """
         # If no vision model is available in the current session, force OCR
         if not has_vision_model:
-            extracted_text, conf = await self.ocr_engine.extract_text(image_path)
+            extracted_text, conf, engine_name = await self.ocr_engine.extract_text(image_path)
             return MediaRoutingResult(
                 method="OCR",
                 text_density=1.0,
                 confidence=conf,
-                reason="No vision model configured for session; automatically falling back to OCR pipeline.",
+                reason=f"No vision model configured for session; automatically falling back to OCR pipeline.",
                 extracted_text=extracted_text,
-                needs_vision_model=False
+                needs_vision_model=False,
+                engine_name=engine_name if engine_name != "None" else None
             )
 
         prompt_clean = user_prompt.lower()
@@ -101,14 +103,15 @@ class MediaRouter:
 
         # High Text Density (> 30%) with text-oriented prompt -> OCR Path
         if density >= TEXT_DENSITY_OCR_THRESHOLD and ocr_kw_count >= vision_kw_count:
-            extracted_text, conf = await self.ocr_engine.extract_text(image_path)
+            extracted_text, conf, engine_name = await self.ocr_engine.extract_text(image_path)
             return MediaRoutingResult(
                 method="OCR",
                 text_density=density,
                 confidence=conf,
                 reason=f"High text density ({density:.1%}) & document inquiry -> Efficient OCR Path.",
                 extracted_text=extracted_text,
-                needs_vision_model=False
+                needs_vision_model=False,
+                engine_name=engine_name if engine_name != "None" else None
             )
 
         # Explicit vision question

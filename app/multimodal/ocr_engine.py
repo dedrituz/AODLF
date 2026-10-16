@@ -17,20 +17,24 @@ class OCREngine:
 
     def __init__(self):
         self._paddle_available = False
+        """
+        # paddle non-functional
         try:
             from paddleocr import PaddleOCR
             import paddle.core.ops as ops # major source of logs/errors that pollute stdout
             self._paddle_ocr = PaddleOCR(use_angle_cls=True, lang='en')
             self._paddle_available = True
-        except ImportError:
+        except Exception:
             pass
+        """
 
             
         self._easy_available = False
         try:
             import easyocr
             self._easy_reader = easyocr.Reader(['en'], verbose=False)
-        except ImportError:
+            self._easy_available = True
+        except Exception:
             pass
 
         self._tesseract_available = False
@@ -38,10 +42,10 @@ class OCREngine:
             import pytesseract
             self._pytesseract = pytesseract
             self._tesseract_available = True
-        except ImportError:
+        except Exception:
             pass
 
-    async def extract_text(self, image_path: Path, lang: str = "en") -> Tuple[str, float]:
+    async def extract_text(self, image_path: Path, lang: str = "en") -> Tuple[str, float, str]:
         """Extracts text from an image file using the defined hierarchy."""
         path = Path(image_path)
         if not path.exists():
@@ -76,7 +80,7 @@ class OCREngine:
                     
                     combined_text = "\n".join(texts).strip()
                     if combined_text:
-                        return combined_text, max_conf
+                        return combined_text, max_conf, "PaddleOCR"
             except Exception:
                 pass
 
@@ -93,7 +97,7 @@ class OCREngine:
                             max_conf = max(max_conf, float(conf))
                     combined_text = "\n".join(texts).strip()
                     if combined_text:
-                        return combined_text, max_conf
+                        return combined_text, max_conf, "EasyOCR"
             except Exception:
                 pass
 
@@ -104,8 +108,8 @@ class OCREngine:
                 text = await loop.run_in_executor(None, self._pytesseract.image_to_string, pil_img)
                 text = text.strip()
                 if text:
-                    return text, 0.75
+                    return text, 0.75, "Tesseract"
             except Exception:
                 pass
 
-        return "[OCR Engine: Unreadable/No Text. Route to Vision Model]", 0.0
+        return "[OCR Engine: Unreadable/No Text. Route to Vision Model]", 0.0, "None"

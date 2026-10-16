@@ -145,7 +145,7 @@ class BackendOrchestrator:
                 if media_res.method == "OCR":
                     yield StreamChunk(
                         event_type="status",
-                        content=f"Performing OCR on '{resolved_file.name}' (Density: {media_res.text_density:.1%})..."
+                        content=f"OCR successful (using {media_res.engine_name}) for '{resolved_file.name}'. Text added to context."
                     )
                     annotated_contexts.append(
                         AnnotatedContextObject(
@@ -160,7 +160,7 @@ class BackendOrchestrator:
                 else:
                     yield StreamChunk(
                         event_type="status",
-                        content=f"Routing image '{resolved_file.name}' to Multimodal Vision Path..."
+                        content=f"Image requires visual modality ({media_res.reason}); routing to Multimodal Vision model."
                     )
                     requires_vision_model = True
                     vision_image_base64 = DocumentLoader.encode_image_base64(resolved_file)
@@ -191,7 +191,7 @@ class BackendOrchestrator:
         routing_decision: RoutingDecision = await self.router.route_prompt(
             prompt=user_input,
             provider=provider,
-            has_image=current_turn_has_image or image_in_context,
+            has_image=requires_vision_model or image_in_context,
             requires_vision_model=requires_vision_model
         )
 
@@ -255,6 +255,9 @@ class BackendOrchestrator:
             )
             self.session_state.title = title
 
+        """
+        # Follow-ups are not working thus have been commented out.
+
         # Background Task 2: Predictive Follow-Up Questions
         yield StreamChunk(event_type="status", content="Generating follow-up suggestions...")
         suggestions = await BackgroundIntelligence.generate_predictive_questions(
@@ -263,6 +266,7 @@ class BackendOrchestrator:
             user_prompt=user_input,
             assistant_response=full_response_text
         )
+        """
 
         yield StreamChunk(
             event_type="metadata",
@@ -275,7 +279,7 @@ class BackendOrchestrator:
                     "reason": routing_decision.reason,
                     "confidence": routing_decision.confidence
                 },
-                "suggestions": suggestions,
+                #"suggestions": suggestions,
                 "session_title": self.session_state.title,
                 "total_tokens_used": self.session_state.total_tokens_used
             }

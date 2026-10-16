@@ -15,12 +15,12 @@ AODLF (Automated Open-Domain Learning Framework) is built around the idea that a
 ## Current Features
 
 - **Intelligent Tiered Routing** — Combines fast keyword heuristics with asynchronous LLM-based semantic classification to automatically route queries to the most appropriate model tier (basic, complex, or vision), balancing speed and capability.
-- **Multimodal Document Intelligence** — Supports image and document attachments. Images are analyzed for text density and routed through either a lightweight OCR pipeline (PaddleOCR → EasyOCR → Tesseract) or a vision model. PDFs are parsed with a hybrid approach: digital text extraction for standard pages, OCR-based transcription for scanned pages.
+- **Multimodal Document Intelligence** — Supports image and document attachments. Images are analyzed for text density and routed through either a lightweight OCR pipeline (PaddleOCR → EasyOCR → Tesseract) or a vision model. PDFs are parsed with a hybrid approach: digital text extraction for standard pages, OCR-based transcription for scanned pages. **OCR engine usage is now reported in status updates.**
 - **Semantic Context Compaction** — Long conversations are automatically summarized by the active LLM (rather than simply truncated) to preserve meaning while managing token budgets.
 - **Hardware-Aware Model Assignment** — Scans local CPU, RAM, and GPU/VRAM to intelligently suggest which models to assign to each routing tier.
 - **Hybrid Inference** — Supports local models via Ollama (and any custom OpenAI-compatible endpoint such as llama.cpp or vLLM) alongside major cloud providers.
 - **Real-Time SSE Streaming** — Multi-channel streaming via Server-Sent Events: separate events for status updates, thinking/reasoning traces, response tokens, and final metadata.
-- **Post-Response Intelligence** — After each response, a lightweight model generates 3–4 contextually relevant follow-up questions, and the session is auto-titled on the first turn.
+- **Post-Response Intelligence (In Progress)** — Currently refining contextually relevant follow-up questions and session auto-titling.
 - **Dynamic Configuration** — API keys and provider endpoints can be added or changed live from within the CLI, without restarting.
 
 ---
@@ -167,7 +167,7 @@ AODLF is in active early development. The backend infrastructure layer is largel
 
 ### What's Working
 - Full inference pipeline with tiered routing and streaming
-- Multimodal image and document processing
+- Multimodal image and document processing (with engine reporting)
 - Semantic context management and compaction
 - All 7 provider integrations (local + cloud)
 - Complete CLI interface and FastAPI server

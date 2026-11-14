@@ -153,7 +153,7 @@ class BackendOrchestrator:
                             source=str(resolved_file),
                             method="OCR",
                             confidence=media_res.confidence,
-                            content=media_res.extracted_text or "[Empty OCR Text]",
+                            content=f"[IMAGE_OCR_START]\n{media_res.extracted_text or '[Empty OCR Text]'}\n[IMAGE_OCR_END]",
                             metadata={"text_density": media_res.text_density}
                         )
                     )
@@ -191,9 +191,20 @@ class BackendOrchestrator:
         routing_decision: RoutingDecision = await self.router.route_prompt(
             prompt=user_input,
             provider=provider,
+            history=self.context_manager.messages,
             has_image=requires_vision_model or image_in_context,
             requires_vision_model=requires_vision_model
         )
+
+        # Re-classify with full context if the LLM indicates ambiguity (e.g., "needs_context")
+        if routing_decision.needs_more_context and len(self.context_manager.messages) > 1:
+            routing_decision = await self.router.route_prompt(
+                prompt=user_input,
+                provider=provider,
+                history=self.context_manager.messages,
+                has_image=requires_vision_model or image_in_context,
+                requires_vision_model=requires_vision_model
+            )
 
         selected_model = routing_decision.selected_model
         yield StreamChunk(

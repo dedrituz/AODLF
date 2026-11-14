@@ -1,6 +1,6 @@
 # AODLF — Automated Open-Domain Learning Framework
 
-> **v0.3.3** · Python · FastAPI · Ollama · Multi-Provider AI Backend
+> **v0.3.4** · Python · FastAPI · Ollama · Multi-Provider AI Backend
 
 An adaptive, modular AI orchestration backend designed to evolve into a full educational platform. At its current stage, it provides a sophisticated general-purpose AI chat backend with intelligent tiered routing, multimodal document processing, and support for both local and cloud inference providers.
 

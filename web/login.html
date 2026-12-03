@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sign In — AODLF</title>
+  <link rel="stylesheet" href="/static/css/app.css" />
+</head>
+<body>
+  <section class="centered-shell">
+    <div class="card auth-card">
+      <div class="brand-header">
+        <span class="brand-badge">AODLF v0.4</span>
+        <h1 id="auth-org-name">AODLF Organization</h1>
+        <p class="muted">Sign in to access Classrooms, Repositories, and Research.</p>
+      </div>
+
+      <div id="auth-notice-box" class="notice-banner"></div>
+
+      <div class="tab-row">
+        <button type="button" class="tab-btn active" data-auth-tab="login">Sign In</button>
+        <button type="button" class="tab-btn" data-auth-tab="register" id="tab-register-btn">Create Account</button>
+      </div>
+
+      <div id="auth-error" class="alert alert-error hidden"></div>
+
+      <form id="login-form" class="stack-form">
+        <label>
+          <span>Email</span>
+          <input type="email" id="login-email" required placeholder="you@organization.edu" autocomplete="email" />
+        </label>
+        <label>
+          <span>Password</span>
+          <input type="password" id="login-password" required placeholder="••••••••" autocomplete="current-password" />
+        </label>
+        <button type="submit" class="btn btn-primary">Sign In</button>
+      </form>
+
+      <form id="register-form" class="stack-form hidden">
+        <div id="invite-banner" class="alert alert-info hidden"></div>
+        <label>
+          <span>Email</span>
+          <input type="email" id="reg-email" required placeholder="you@organization.edu" autocomplete="email" />
+        </label>
+        <label>
+          <span>Display Name</span>
+          <input type="text" id="reg-name" required placeholder="Jane Doe" />
+        </label>
+        <label>
+          <span>Password (min 6 chars)</span>
+          <input type="password" id="reg-password" required minlength="6" placeholder="••••••••" autocomplete="new-password" />
+        </label>
+        <label>
+          <span>Invite Token (optional for members, required for invited roles)</span>
+          <input type="text" id="reg-invite-token" placeholder="Paste invite token if provided" />
+        </label>
+        <button type="submit" class="btn btn-primary">Create Account</button>
+      </form>
+    </div>
+  </section>
+  <script type="module" src="/static/js/page-login.js"></script>
+</body>
+</html>

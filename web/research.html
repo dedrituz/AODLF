@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Research — AODLF</title>
+  <link rel="stylesheet" href="/static/css/app.css" />
+</head>
+<body>
+  <section class="app-shell">
+    <header id="app-topbar" class="topbar"></header>
+    <div id="monitoring-banner" class="monitoring-bar"></div>
+
+    <main class="workspace-layout">
+      <aside class="sidebar">
+        <div class="sidebar-actions">
+          <button type="button" id="new-classroom-btn" class="btn btn-primary btn-sm hidden">+ Classroom</button>
+          <button type="button" id="new-chat-btn" class="btn btn-primary btn-sm">+ New Research Chat</button>
+          <button type="button" id="new-workspace-btn" class="btn btn-secondary btn-sm">+ Workspace</button>
+        </div>
+        <div id="sidebar-mode-hint" class="sidebar-hint muted small">
+          Research chats stay isolated and open-domain in Research Mode.
+        </div>
+        <div id="workspace-tree" class="workspace-tree"></div>
+      </aside>
+
+      <section class="chat-panel">
+        <div id="mode-banner" class="mode-banner mode-research">
+          <span class="pill pill-research">Research Mode</span>
+          <span class="small">Open-domain inquiry &amp; deep research workspace. Borrow from linked Repositories or attach files directly.</span>
+        </div>
+
+        <div id="no-chat-selected" class="empty-state">
+          <h2 id="empty-state-title">No Research Chat Selected</h2>
+          <p id="empty-state-desc" class="muted">Create or select a Research chat from the left sidebar for open-domain inquiry.</p>
+        </div>
+
+        <div id="active-chat-container" class="chat-container hidden">
+          <div class="chat-header">
+            <div class="chat-title-group">
+              <button type="button" id="chat-back-btn" class="btn btn-secondary btn-sm hidden">← Back</button>
+              <h2 id="active-chat-title">New Research Chat</h2>
+              <span id="active-chat-mode-badge" class="pill pill-research">Research</span>
+            </div>
+            <div class="chat-controls">
+              <select id="chat-workspace-select" title="Workspace Folder">
+                <option value="">Unassigned</option>
+              </select>
+              <select id="chat-provider-select" title="Server Inference Provider">
+                <option value="">Select Provider</option>
+              </select>
+              <span id="chat-provider-status" class="pill small hidden"></span>
+              <select id="chat-model-select" title="Model Selection">
+                <option value="">Auto (Smart Routing)</option>
+              </select>
+              <button type="button" id="chat-link-repo-btn" class="btn btn-secondary btn-sm">📦 Link Repo</button>
+              <button type="button" id="chat-rag-btn" class="btn btn-secondary btn-sm">RAG</button>
+              <button type="button" id="chat-compact-btn" class="btn btn-secondary btn-sm">Compact</button>
+            </div>
+          </div>
+
+          <div id="chat-info-strip" class="info-strip hidden"></div>
+          <div id="chat-repos-bar" class="repo-bar hidden"></div>
+          <div id="chat-attachments-bar" class="attachments-bar hidden"></div>
+          <div id="chat-messages" class="chat-messages"></div>
+          <div id="chat-stream-area" class="stream-area hidden"></div>
+
+          <form id="chat-composer" class="chat-composer">
+            <input
+              type="file"
+              id="chat-file-input"
+              accept=".pdf,.docx,.txt,.md,.json,.csv,.py,.html,.js,.ts,.c,.cpp,.rs,.go,.yaml,.yml,.png,.jpg,.jpeg,.webp,.bmp,.gif,.tiff"
+              class="hidden"
+            />
+            <div class="attach-row">
+              <button type="button" id="chat-attach-btn" class="btn btn-secondary btn-sm">📎 Attach to Message</button>
+              <button type="button" id="chat-upload-rag-btn" class="btn btn-secondary btn-sm">📚 Upload &amp; Index to RAG</button>
+              <button type="button" id="chat-web-search-btn" class="btn btn-secondary btn-sm">🌐 Web Search: Off</button>
+              <span id="staged-attachment-chip" class="staged-chip hidden"></span>
+            </div>
+            <div class="prompt-row">
+              <textarea
+                id="chat-prompt-input"
+                rows="2"
+                placeholder="Ask a research question... (Enter to send, Shift+Enter for newline)"
+              ></textarea>
+              <button type="button" id="chat-stop-btn" class="btn btn-danger hidden">■ Stop</button>
+              <button type="submit" id="chat-send-btn" class="btn btn-primary">Send</button>
+            </div>
+          </form>
+        </div>
+      </section>
+    </main>
+  </section>
+  <script type="module" src="/static/js/page-research.js"></script>
+</body>
+</html>

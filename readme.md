@@ -1,27 +1,42 @@
 # AODLF — Automated Open-Domain Learning Framework
 
-> **v0.3.5** · Python · FastAPI · Ollama · Dual-Layer RAG · Multi-Provider AI Backend
+> **v0.4.0** · Python · FastAPI · Multi-Page Web UI · Hybrid RAG · MCP · Multi-Provider AI Server
 
-An adaptive, modular AI orchestration backend designed to evolve into a full educational platform. At its current stage, it provides a sophisticated AI chat and document-grounded learning backend with capability-aware smart routing, hierarchical multi-model delegation, dual-layer hybrid RAG with Classroom & Exploration modes, dynamic multimodal projection, and support for both local and cloud inference providers.
+An organization-scoped, server-hosted AI learning and research platform. All inference connections, document processing, RAG indexing, RBAC authentication, and MCP tool execution run strictly server-side, exposed through a localhost/Tailscale FastAPI backend, a multi-page vanilla web interface, and a server-only Level 0 Root control CLI.
 
 ---
 
 ## Overview
 
-AODLF (Automated Open-Domain Learning Framework) is built around the idea that an AI assistant for learning should be *intelligent about resources*: routing simple questions to fast models, complex reasoning to powerful ones, delegating upward/laterally mid-turn when a model needs visual or deeper reasoning help, and indexing attached study materials and past turns into a hybrid RAG store. The platform now supports switching live between **Classroom Mode** (strict RAG-grounded responses with inline source citations) and **Exploration Mode** (open-domain inquiry augmented with RAG and episodic memory), built atop a modular provider and streaming infrastructure.
+AODLF combines strict curriculum-grounded study (**Classroom Mode**) with open-domain inquiry (**Research Mode**) inside a multi-user server architecture:
+
+- **Classroom Mode** — Workspaces, moderated Classrooms, Main Channel announcements (with AI drafting), visible/hidden resource controls, and shared **Repositories** indexed once per scope and citation-grounded for students.
+- **Research Mode** — Persistent personal conversations augmented with uploaded files, linked Repositories, episodic RAG recall, and optional live **Web Search MCP** grounding.
+- **Strictly Server-Side Connections** — Browsers never talk directly to Ollama or cloud model APIs. Local providers (`ollama`, `custom`) are optional and remain disabled until an admin configures a server-reachable URL, and chats return clear HTTP `503` guidance if no provider is configured or reachable.
 
 ---
 
-## Current Features
+## Key Features
 
-- **Capability-Filtered, Hardware-Aware Smart Assignment** — Filters out non-generative models (embeddings, decision/classifier, rerank, TTS/ASR) via explicit capability metadata, scans local CPU/RAM/GPU VRAM, and automatically maps generative models across Basic, Complex, Vision, and Default tiers using parameter count, disk footprint (`size_bytes`), and memory budgets — with zero hardcoded model IDs.
-- **Intelligent Tiered & Hierarchical Multi-Model Delegation** — Combines fast keyword heuristics with asynchronous LLM-based semantic classification, plus an acyclic DAG controller (`basic`/`default` → `vision` / `complex`) allowing models to deliberate and escalate mid-turn (`[[DELEGATE:...]]`) without loops or downward hops.
-- **Dual-Layer Hybrid RAG & Classroom Mode** — Structure-aware chunking (`SmartChunker` for PDF pages, Markdown headings, and code symbols), 3-tier embeddings (Ollama `/api/embed` → OpenAI `text-embedding-3-small` → deterministic 512-d NumPy N-gram hash), and Hybrid Dense Cosine + Okapi BM25 + RRF retrieval across both attached documents and evicted episodic conversation turns. Switch between `exploration` and strict citation-grounded `classroom` modes via `/mode` or `POST /api/rag/mode`.
-- **Ephemeral Session RAG Lifecycle** — Uses SQLite (`data/rag_store.db`) during active sessions to keep large documents out of RAM while guaranteeing zero persistent residue via crash-protected startup cleanup, cascading `/clear`, and CLI/FastAPI/`atexit` shutdown purges.
-- **Dynamic Multimodal Context Projection & Low-Density Safeguards** — Decouples attached images (`ImageRegistry`) from static working memory so text-only and vision models can alternate freely in the same session without payload errors. Measures true edge text density (`TEXT_DENSITY_OCR_THRESHOLD = 0.15`), confirms OCR fallback interactively on low-density images before sending to text-only models, and supports 3-path OCR-to-Vision promotion (manual `/promote-image`, prompt visual-intent detection, and autonomous `[[ATTACH_IMAGE:...]]` / `[[DELEGATE:vision:...]]` interception).
-- **Non-Destructive Cumulative Compaction** — Archives evicted conversation turns verbatim into Episodic RAG before rolling older turns into a cumulative summary within token budgets.
-- **Hybrid Inference & Dynamic Configuration** — Supports local models via Ollama and custom OpenAI-compatible endpoints (llama.cpp, vLLM) alongside OpenAI, Groq, DeepSeek, Anthropic, and OpenRouter, with live API key and endpoint updates without restarting.
-- **Real-Time 6-Channel SSE Streaming** — Emits `status`, `warning`, `thought_delta`, `content_delta`, `metadata`, and `error` events over Server-Sent Events, including interactive confirmation metadata and full delegation/RAG diagnostics.
+- **4-Tier Role-Based Access Control (RBAC) & Audit Logging**
+  - **Level 0 (`Root Admin`)** — CLI-only role (`python -m server.root_ctl`); web login and chat UI are blocked by design.
+  - **Level 1 (`Admin`)** — Organization user management, invites, suspension/unsuspension, non-destructive delete + opt-in data purge, provider/API key config, model & MCP health pings, and full audit log inspection (`Web` + `Root CLI` actions).
+  - **Level 2 (`Teacher / Lead`)** & **Level 3 (`Student / Member`)** — Role-scoped Classroom moderation, org vs. personal Repositories, and isolated personal chats.
+- **Account Suspension & Non-Destructive Deletion**
+  - Suspended accounts are blocked from login (`HTTP 403 ACCOUNT_SUSPENDED`) and API access, redirected to `/suspended` with their suspension reason, and notified via SMTP/audit log.
+  - Deleting a user preserves server data by default; admins/root can permanently purge retained chats, personal repositories, workspaces, and RAG/upload files in a separate explicit step.
+- **Multi-Page Web UI (Zero External CDNs)**
+  - Dedicated pages: `/login`, `/suspended`, `/classroom`, `/repositories`, `/research`, `/admin` (with `/` redirecting to `/classroom`, or `/?invite=...` to `/login?invite=...`).
+  - Clean in-page modals (`showFormModal`, `showConfirmModal`), left-sidebar ordering (`Recent Conversations`, workspace-grouped Classrooms/Chats, and unassigned items below), file-picker uploads (`<input type="file">`), provider status badges, **■ Stop** / abort SSE streaming, safe Markdown & code-block Copy rendering (`renderMarkdownSafe`), and turn-end predictive follow-up chips.
+- **Classrooms, Repositories & Index-Once `ScopedRAGPool`**
+  - Classroom and Repository attachments are chunked and embedded **once** into isolated scope SQLite stores (`data/rag_classrooms/*.db`, `data/rag_repos/*.db`) and shared across linked chats via `extra_rag_contexts`, filtering by `visible` / `hidden` status and user permissions (`owner` / `edit` / `view`).
+  - Member-created (`L3`) non-org Repositories are blocked (`403`) from being linked into another user's classroom while remaining usable in the member's own chats and member-created classrooms.
+- **Tiered Intelligent Routing, Hierarchical Delegation & Hybrid RAG**
+  - Capability-filtered, hardware-aware `SmartModelAssigner` (Basic / Complex / Vision tiers) across Ollama, Custom, OpenAI, Groq, DeepSeek, Anthropic, and OpenRouter.
+  - Dual-pass semantic complexity classifier (forwarding recent conversation history on ambiguous prompts) and acyclic DAG model delegation (`basic`/`default` -> `vision`/`complex`).
+  - Per-chat persistent Hybrid RAG (`Dense Cosine + Okapi BM25 + RRF`) with structure-aware chunking (`SmartChunker`), cumulative context compaction + Episodic RAG archival, and dynamic `ImageRegistry` OCR/Vision promotion.
+- **Web Search MCP (`mcp` 2.x stdio)**
+  - Extensible `MCPClientManager` running [web_search_server.py](server/mcp/servers/web_search_server.py) over stdio with two tools: `web_search` (DuckDuckGo via `ddgs`) and SSRF-hardened `fetch_webpage` (blocking localhost/private/link-local IPs). Toggleable per composer turn (`🌐 Web Search: On/Off`) with persisted `Web Sources` citations.
 
 ---
 
@@ -29,19 +44,34 @@ AODLF (Automated Open-Domain Learning Framework) is built around the idea that a
 
 | Provider | Type | Notes |
 |----------|------|-------|
-| Ollama | Local | Default; no API key required (`/api/tags` & `/api/show` capability inspection) |
-| Custom (llama.cpp / vLLM / etc.) | Local | Any OpenAI-compatible endpoint |
-| OpenAI | Cloud | GPT-4o, GPT-4o-mini, o3-mini |
-| Groq | Cloud | Ultra-fast LPU inference |
-| DeepSeek | Cloud | DeepSeek-V3, DeepSeek-R1 (with thinking traces) |
-| Anthropic | Cloud | Claude 3.5 Sonnet, Haiku, Opus |
-| OpenRouter | Cloud | Gateway to 200+ models |
+| `ollama` | Local (Server) | Optional; disabled until `OLLAMA_BASE_URL` is configured on server |
+| `custom` | Local (Server) | Optional OpenAI-compatible server endpoint (llama.cpp / vLLM / TGI) |
+| `openai` | Cloud API | GPT-4o, GPT-4o-mini, o3-mini |
+| `groq` | Cloud API | Fast LPU OpenAI-compatible inference |
+| `deepseek` | Cloud API | DeepSeek-V3 / DeepSeek-R1 (reasoning traces) |
+| `anthropic` | Cloud API | Claude Sonnet / Haiku / Opus |
+| `openrouter` | Cloud API | Universal OpenAI-compatible gateway |
 
 ---
 
-## Usage
+## Quick Start
 
-### Quick Start
+### 1. Install Dependencies
+
+```bash
+pip install -r requirements.txt
+```
+
+> EasyOCR (or Tesseract) provides offline OCR fallback for images and scanned PDF pages when text density is above `TEXT_DENSITY_OCR_THRESHOLD`.
+
+### 2. Initialize Organization & Create First Admin (Level 0 Root CLI)
+
+```bash
+python -m server.root_ctl init-org
+python -m server.root_ctl create-admin --email admin@example.com --name "Org Admin"
+```
+
+### 3. Start the Server
 
 **Windows:**
 ```bat
@@ -53,158 +83,97 @@ run.bat
 ./run.sh
 ```
 
-> If startup takes a while, it is likely that EasyOCR (or an OCR backend) is loading models into memory on first run. This is a one-time initialization cost per session.
-
----
-
-### CLI Mode (Default)
-
-Launches the interactive terminal interface. This is the primary way to use AODLF.
-
+**Or directly with Python:**
 ```bash
-python main.py
+python main.py --host 127.0.0.1 --port 8000
 ```
 
-The CLI walks you through a 5-step setup on each launch:
-
-1. **Initialization** — Scans all configured providers and tests connectivity.
-2. **Provider Selection** — Choose from any connected local or cloud provider.
-3. **Model Routing Setup** — Inspect generative models (with parameter size, disk footprint, and capabilities) and review auto-suggested tier assignments (Basic / Complex / Vision). Accept, customize per-tier, or select a single fixed model.
-4. **Model Warmup** — Verifies the model is loaded and ready (with a live timer spinner).
-5. **Chat** — Stream responses with live status updates, low-density image safeguard prompts, optional thinking traces, hierarchical delegation hop trails, and RAG/context usage metrics.
-
-#### Attaching Files, RAG & Multimodal Controls
-
-Paste a full absolute path (quoted or unquoted) anywhere in your message, or pre-index files directly without sending a chat turn:
-
-```
-You: /attach "C:\Users\me\Documents\lecture_notes.pdf"
-You: /mode classroom
-You: Summarize the key algorithms in this document "C:\Users\me\Documents\lecture_notes.pdf"
-You: What does this diagram show? C:\Users\me\Desktop\circuit.png
-You: /rag
-You: /images
-You: /promote-image circuit.png
-```
+Open `http://127.0.0.1:8000` in your browser (sign in at `/login`; Swagger API docs are at `http://127.0.0.1:8000/docs`). Use `--host <tailscale-ip>` or set `AODLF_HOST` to expose over your Tailscale VPN.
 
 ---
 
-### API Server Mode
+## Level 0 Root Control CLI (`python -m server.root_ctl`)
 
-Runs a FastAPI backend for integration with web or mobile frontends.
-
-```bash
-python main.py --server --host 127.0.0.1 --port 8000
-```
-
-Interactive API documentation is available at `http://127.0.0.1:8000/docs`.
-
-#### API Endpoints
-
-| Endpoint | Method | Description |
-|----------|--------|-------------|
-| `/health` | GET | Service availability and synced version check (`v0.3.5`) |
-| `/api/providers` | GET | All provider statuses and model counts |
-| `/api/models` | GET | Generative model list with `size_bytes`, `size_gb`, capabilities & smart routing tiers |
-| `/api/specs` | GET | Local hardware specifications |
-| `/api/config/api-key` | POST | Dynamically update an API key or endpoint URL |
-| `/api/compact` | POST | Manually trigger cumulative context compaction & Episodic RAG archival |
-| `/api/rag/status` | GET | Inspect active RAG backend, indexed documents, episodic memory & learning mode |
-| `/api/rag/ingest` | POST | Standalone ingestion of a document or OCR image into RAG |
-| `/api/rag/mode` | POST | Switch learning mode (`"exploration"` or `"classroom"`) |
-| `/api/images` | GET | List dynamically tracked session images, densities, OCR & promotion states |
-| `/api/images/promote` | POST | Promote an OCR-only image (`image_id`, filename, or `"all"`) to direct Vision |
-| `/api/chat` | POST | Core chat endpoint — streams 6 SSE event types (`learning_mode` & `confirm_low_density_ocr` supported) |
+| Command | Description |
+|---------|-------------|
+| `init-org` | Configure organization name, role presets (`education` / `corporate`), signup, and monitoring notice |
+| `list-users` | List all accounts (`0`–`3`) including status and retained data counts |
+| `create-admin` | Create a Level 1 Admin account |
+| `create-user` | Create a user at access level `1`, `2`, or `3` |
+| `invite` | Generate a direct invite token & `/login?invite=...` URL |
+| `set-level` | Change a user's access level (`1`, `2`, or `3`) |
+| `suspend` | Suspend an account without deleting stored data |
+| `unsuspend` | Reactivate a suspended account |
+| `delete-user` | Delete an account (`--purge-data` optional; data preserved by default) |
+| `cleanup-deleted-data` | Inspect or permanently purge retained data of deleted users |
+| `ping-models` | Ping server providers/models to check availability and latency |
+| `audit-logs` | View recent unified audit log entries (`web` + `root_cli`) |
+| `backup-db` | Create a safe SQLite backup snapshot in `data/backups/` |
 
 ---
 
-### CLI Commands
+## Server Pages & Key API Endpoints (`v0.4.0`)
 
-Type any command at the prompt during a session:
-
-| Command | Aliases | Description |
-|---------|---------|-------------|
-| `/help` | — | Show available commands for the current mode |
-| `/list` | `/providers` | List providers (in menu) or models with sizes, tiers & capabilities (in chat/selection) |
-| `/list-providers` | — | List all configured inference providers and connectivity status |
-| `/add-api <provider> <key>` | — | Add or update an API key |
-| `/edit-api provider=<p> key=<k>` | — | Edit an API key using keyword arguments |
-| `/set-endpoint <provider> <url>` | — | Set a custom base URL for a provider |
-| `/specs` | `/scan` | Display scanned hardware specs and VRAM/RAM details |
-| `/debug` | — | Inspect internal state: session info, tiers, tokens, RAG stats, and image registry |
-| `/route` | — | View the current smart routing tier configuration |
-| `/model <name \| auto>` | — | Override the active model or reset to smart routing |
-| `/mode <exploration \| classroom>` | — | Switch between open Exploration and strict RAG Classroom mode |
-| `/attach <absolute_path>` | `/index` | Pre-index a document or OCR image into the RAG store |
-| `/rag` | `/docs`, `/context` | Inspect indexed documents, embedding backend, and episodic memory |
-| `/images` | — | List tracked images, text densities, OCR status, and promotion states |
-| `/promote-image <id \| file \| all>` | — | Upgrade OCR-only image(s) to direct Vision attachment |
-| `/compact` | — | Manually force cumulative compaction & archive turns to Episodic RAG |
-| `/clear` | — | Clear chat history, images, episodic memory, and the RAG store |
-| `/back` | — | Return to provider selection |
-| `/exit` | `/bye`, `/close`, `/quit` | Exit the application (cleans up ephemeral RAG storage) |
+- **Web Pages**: `/` (`302` redirect), `/login`, `/suspended`, `/classroom`, `/repositories`, `/research`, `/admin`
+- **Health & Auth**: `/health` (`{"status": "online", "framework": "AODLF", "version": "0.4.0"}`), `/api/auth/org`, `/api/auth/invite/{token}`, `/api/auth/register`, `/api/auth/login`, `/api/auth/me`, `/api/auth/logout`
+- **Workspaces & Classrooms**: `/api/workspaces/*`, `/api/classrooms/*` (join by code, members, posts + AI draft, visible/hidden attachments, linked repositories)
+- **Repositories**: `/api/repositories/*` (CRUD, `owner`/`edit`/`view` ACLs, visible/hidden attachments)
+- **Chats, RAG & Streaming**: `/api/chats/*`, `/api/chats/{id}/repositories`, `/api/chats/{id}/attachments`, `/api/chats/{id}/rag/status`, `/api/chats/{id}/rag/ingest`, `/api/chats/{id}/compact`, `/api/chats/{id}/images`, `POST /api/chats/{id}/stream` (6-event SSE with disconnect cancellation + optional `enable_web_search`)
+- **Providers & Models**: `GET /api/providers`, `GET /api/models`, `GET /api/specs`
+- **MCP**: `GET /api/mcp/servers`, `POST /api/mcp/servers/{server_id}/tools/{tool_name}`, `POST /api/admin/mcp/{server_id}/ping`
+- **Admin**: `/api/admin/users/*`, `/api/admin/invites/*`, `/api/admin/cleanup/*`, `/api/admin/org-settings`, `POST/DELETE /api/admin/config/api-key`, `POST /api/admin/config/default-provider`, `POST /api/admin/ping-model`, `GET /api/admin/audit-logs`
 
 ---
 
-## Configuration
-
-Create a `.env` file in the project root to configure providers:
+## Configuration (`.env`)
 
 ```env
-# Local providers (optional — Ollama defaults to http://localhost:11434)
-OLLAMA_BASE_URL="http://localhost:11434"
-CUSTOM_ENDPOINT_URL="http://localhost:8080/v1"
+# Network & CORS (optional; defaults to 127.0.0.1:8000)
+AODLF_HOST="127.0.0.1"
+AODLF_PORT="8000"
+# AODLF_ALLOWED_ORIGINS="http://100.x.y.z:8000"
 
-# Cloud providers (add any you want to use)
+# Default provider (optional: auto-selects first connected if unset)
+# DEFAULT_PROVIDER="openai"
+
+# Local providers (optional — disabled unless URL is explicitly set)
+# OLLAMA_BASE_URL="http://localhost:11434"
+# CUSTOM_ENDPOINT_URL="http://localhost:8080/v1"
+
+# Cloud providers (set any you want to use)
 OPENAI_API_KEY="sk-..."
-GROQ_API_KEY="gsk_..."
-DEEPSEEK_API_KEY="sk-..."
-ANTHROPIC_API_KEY="sk-ant-..."
-OPENROUTER_API_KEY="sk-or-..."
+# GROQ_API_KEY="gsk_..."
+# DEEPSEEK_API_KEY="sk-..."
+# ANTHROPIC_API_KEY="sk-ant-..."
+# OPENROUTER_API_KEY="sk-or-..."
+
+# Optional SMTP notifications for invites & suspensions
+# SMTP_HOST="smtp.example.com"
+# SMTP_PORT="587"
+# SMTP_USER=""
+# SMTP_PASS=""
+# SMTP_FROM="aodlf@example.com"
 ```
 
-Keys can also be added or updated live using `/add-api`, `/edit-api`, `/set-endpoint`, or `POST /api/config/api-key` — no restart required.
-
----
-
-## Installation
-
-```bash
-pip install -r requirements.txt
-```
-
-> For OCR support, at least one OCR backend (EasyOCR or Tesseract) must be available. The system gracefully checks available backends and preserves Vision fallback when OCR cannot extract readable text.
+Providers, API keys, and `DEFAULT_PROVIDER` can also be updated or disabled live in **Admin Settings -> Models & Ping** without restarting.
 
 ---
 
 ## Project Status
 
-AODLF has completed its core orchestration, capability-aware routing, hierarchical delegation, and dual-layer RAG milestones. Exploration-mode MCP tool integrations, learning workspaces (Practice & Vault), and a web frontend are planned for upcoming development phases.
+### Implemented in v0.4.0
+- Multi-user Server–Web architecture with SQLite persistence (`data/aodlf.db`), JWT auth, 4-tier RBAC, invites, suspension lockscreen, non-destructive delete + explicit purge, and unified `web` + `root_cli` audit logs.
+- Multi-page web UI (`/login`, `/suspended`, `/classroom`, `/repositories`, `/research`, `/admin`) with custom modal dialogs, Markdown/code Copy rendering, **■ Stop** SSE abort, predictive suggestions, and zero external CDN assets.
+- Workspaces, Classrooms, and Repositories sharing a single index-once `ScopedRAGPool` per classroom/repository with `visible`/`hidden` resource controls.
+- Fixed OCR 3-tuple handling, 2-pass router history serialization & chunked classification, predictive follow-up generation, optional server-side local providers (`ollama`/`custom`), and offline `503` connection guards.
+- Web Search MCP (`mcp` 2.x stdio `MCPClientManager` + DuckDuckGo search + SSRF-safe webpage fetcher).
 
-### What's Working
-- Capability-filtered, footprint & hardware-aware smart tier assignment across all 7 providers
-- Acyclic hierarchical multi-model delegation (`basic` → `vision` / `complex`) with anti-loop protection
-- Dual-layer hybrid RAG (`SmartChunker`, 3-tier `EmbeddingEngine`, `HybridVectorStore`, `RAGEngine`) with ephemeral SQLite cleanup
-- Classroom Mode (strict RAG grounding with inline citations) and Exploration Mode switching
-- Dynamic multimodal context projection (`ImageRegistry`), low-density safeguards, and 3-path OCR-to-Vision promotion
-- Non-destructive cumulative context compaction with verbatim Episodic RAG archival (fixed async `/compact` & `/api/compact`)
-- Complete interactive CLI (19 commands) and FastAPI SSE server (12 endpoints, synced `v0.3.5`)
+### Planned Next
+- Additional MCP servers (GitHub, StackOverflow, arXiv / scholarly databases) plugged into `MCPClientManager`.
+- Learning Workspaces: Practice Workspace (quizzes, flashcards), personal Vault / revision notes, and progress tracking.
+- End-to-end live model verification, visual polish pass, optional Electron wrapper, and TLS/domain deployment hardening.
 
-### Immediate Next Steps
-- Re-wire `BackgroundIntelligence.generate_predictive_questions()` into the v0.3.5 orchestrator stream
-- Develop a web frontend / SSE client supporting interactive `warning` confirmations, RAG inspection, and mode toggles
-- Implement MCP tool integrations for Exploration Mode (GitHub, StackOverflow, scholarly APIs)
-- Wire optional persistent session/Vault storage (`ChatStore` is scaffolded for future cross-session persistence)
-
-### Eventual Vision
-The platform is designed to evolve into a full AI learning environment with two modes:
-
-- **Classroom Mode** — RAG-restricted responses from uploaded syllabus and course materials, ensuring factual accuracy and citations within a defined knowledge boundary.
-- **Exploration Mode** — Open-domain inquiry powered by RAG and external MCP tools (GitHub, StackOverflow, scholarly databases).
-
-Supporting both modes will be a **Practice Workspace** (quizzes, flashcards), an **Exploration Workspace**, and a **Vault** — a personal hub for organizing research notes and revision materials.
-
-For a full breakdown of what is implemented, how each module works, known caveats, and the complete development roadmap, see [`implementation_tracker.md`](implementation_tracker.md).
+For complete module details and design notes, see [`implementation_tracker.md`](implementation_tracker.md).
 
 ---
 
@@ -213,12 +182,11 @@ For a full breakdown of what is implemented, how each module works, known caveat
 | Component | Technology |
 |-----------|-----------|
 | Backend Framework | FastAPI + Uvicorn |
-| CLI Interface | Rich |
-| HTTP Client | HTTPX (async) |
+| Root CLI | `argparse` + Rich |
+| Persistence & Auth | SQLite (WAL) + PyJWT + PBKDF2-HMAC-SHA256 |
+| Frontend UI | Multi-page HTML + CSS + Vanilla ES Modules (`fetch` / SSE) |
+| Streaming & HTTP | `sse-starlette` + `httpx` (async) |
+| MCP Runtime | `mcp` 2.x (`MCPServer` / `ClientSession` stdio) + `ddgs` + `beautifulsoup4` |
 | Hybrid RAG Search | SQLite + NumPy (Dense Cosine + Okapi BM25 + RRF) |
-| Embeddings | Ollama `/api/embed` → OpenAI `text-embedding-3-small` → Local 512-d Hash |
-| OCR | EasyOCR / Pytesseract (PaddleOCR optional) |
-| Image Processing | Pillow, OpenCV, NumPy |
-| PDF & Document Parsing | pypdf + pypdfium2 + python-docx |
-| GPU Detection | PyTorch CUDA / nvidia-smi |
-| Streaming Protocol | Server-Sent Events (SSE) via sse-starlette |
+| Embeddings | Ollama `/api/embed` -> OpenAI `text-embedding-3-small` -> Local 512-d Hash |
+| Multimodal & OCR | Pillow, OpenCV, `pypdf`, `pypdfium2`, `python-docx`, EasyOCR / Pytesseract |

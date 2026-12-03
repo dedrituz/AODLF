@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Admin Settings — AODLF</title>
+  <link rel="stylesheet" href="/static/css/app.css" />
+</head>
+<body>
+  <section class="app-shell">
+    <header id="app-topbar" class="topbar"></header>
+    <div id="monitoring-banner" class="monitoring-bar"></div>
+
+    <main class="admin-layout">
+      <div class="admin-subnav">
+        <button type="button" class="tab-btn active" data-admin-subtab="users">Users</button>
+        <button type="button" class="tab-btn" data-admin-subtab="invites">Teacher Invites</button>
+        <button type="button" class="tab-btn" data-admin-subtab="cleanup">Data Cleanup</button>
+        <button type="button" class="tab-btn" data-admin-subtab="models">Models &amp; Ping</button>
+        <button type="button" class="tab-btn" data-admin-subtab="audit">Audit Logs</button>
+      </div>
+      <div id="admin-feedback" class="alert hidden"></div>
+      <div id="admin-content" class="admin-content"></div>
+    </main>
+  </section>
+  <script type="module" src="/static/js/page-admin.js"></script>
+</body>
+</html>

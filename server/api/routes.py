@@ -1,0 +1,2872 @@
+﻿"""
+FastAPI REST, SSE, and Web UI Application Routes for the AODLF Server (v0.4.0).
+"""
+
+from contextlib import asynccontextmanager
+import os
+from pathlib import Path
+import re
+import time
+from typing import Any, Dict, List, Optional, Tuple
+import uuid
+
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+from sse_starlette.sse import EventSourceResponse
+
+from server import __version__
+from server.api.sse_handler import SSEFormatter
+from server.auth.dependencies import (
+    assert_can_manage_target,
+    get_current_user,
+    require_admin,
+)
+from server.auth.notifier import Notifier
+from server.auth.security import (
+    create_access_token,
+    dummy_verify,
+    hash_password,
+    sanitize_user,
+    verify_password,
+)
+from server.config.env_manager import EnvManager
+from server.config.settings import (
+    ACCESS_LEVEL_ADMIN,
+    ACCESS_LEVEL_LEAD,
+    ACCESS_LEVEL_MEMBER,
+    ACCESS_LEVEL_ROOT,
+    CHAT_RAG_DIR,
+    DEFAULT_SERVER_HOST,
+    DEFAULT_SERVER_PORT,
+    MAX_UPLOAD_SIZE_BYTES,
+    RAG_TOP_K_DOC_CHUNKS,
+    WEB_DIR,
+)
+from server.core.orchestrator import BackendOrchestrator
+from server.db.database import Database, _UNSET
+from server.mcp import MCPClientManager
+from server.multimodal.context_formatter import AnnotatedContextObject
+from server.multimodal.doc_loader import DocumentLoader, PathValidationError
+from server.multimodal.media_router import MediaRouter
+from server.providers.base import Message
+from server.providers.manager import ProviderManager
+from server.rag.engine import RAGEngine
+from server.rag.vector_store import HybridVectorStore
+from server.routing.smart_assignment import SmartModelAssigner
+from server.routing.system_scanner import SystemScanner
+
+
+class ChatOrchestratorPool:
+    """Manages isolated, persistent-RAG orchestrator instances keyed by chat_id."""
+
+    def __init__(self, db: Database, provider_manager: ProviderManager):
+        self.db = db
+        self.provider_manager = provider_manager
+        self._pool: Dict[str, BackendOrchestrator] = {}
+
+    def get(self, chat_record: Dict[str, Any]) -> BackendOrchestrator:
+        chat_id = chat_record["id"]
+        if chat_id in self._pool:
+            return self._pool[chat_id]
+
+        rag_db_path = self.db.chat_rag_dir / f"{chat_id}.db"
+        store = HybridVectorStore(db_path=rag_db_path, ephemeral=False)
+        rag_engine = RAGEngine(store=store)
+
+        # Hydrate persisted documents into RAGEngine session map if already indexed
+        try:
+            doc_rows = store._conn.execute("SELECT doc_id FROM documents").fetchall()
+            for row in doc_rows:
+                cached = store.get_cached_document(row[0])
+                if cached:
+                    overview, _ = cached
+                    rag_engine.session_documents[overview.doc_id] = overview
+        except Exception:
+            pass
+
+        orch = BackendOrchestrator(
+            provider_manager=self.provider_manager,
+            rag_engine=rag_engine,
+        )
+        orch.session_state.session_id = chat_id
+        orch.session_state.title = chat_record.get("title") or "New Conversation"
+        orch.set_learning_mode(chat_record.get("mode") or "exploration")
+
+        # Hydrate persisted messages into working memory
+        persisted_msgs = self.db.list_messages(chat_id)
+        max_turn = 0
+        for msg in persisted_msgs:
+            t_idx = int(msg.get("turn_index") or 0)
+            if t_idx > max_turn:
+                max_turn = t_idx
+            orch.context_manager.messages.append(
+                Message(
+                    role=msg["role"],
+                    content=msg["content"],
+                    metadata={"turn_index": t_idx, **(msg.get("metadata") or {})},
+                )
+            )
+        orch.session_state.turn_count = max_turn
+
+        self._pool[chat_id] = orch
+        return orch
+
+    def release(self, chat_id: str) -> None:
+        orch = self._pool.pop(chat_id, None)
+        if orch is not None:
+            try:
+                orch.rag_engine.store.close()
+            except Exception:
+                pass
+
+    def close_all(self) -> None:
+        for chat_id in list(self._pool.keys()):
+            self.release(chat_id)
+
+
+class ScopedRAGPool:
+    """
+    Manages shared, persistent, index-once RAG stores for Classrooms and Repositories.
+    Eliminates duplicate chunking/embedding across linked chats while enforcing per-user visibility.
+    """
+
+    def __init__(self, db: Database):
+        self.db = db
+        self._pool: Dict[Tuple[str, str], RAGEngine] = {}
+        self._media_router = MediaRouter()
+
+    def _db_path_for(self, scope_type: str, scope_id: str) -> Path:
+        base_dir = self.db.classroom_rag_dir if scope_type == "classroom" else self.db.repo_rag_dir
+        return base_dir / f"{scope_id}.db"
+
+    def get(self, scope_type: str, scope_id: str) -> RAGEngine:
+        key = (scope_type, scope_id)
+        if key in self._pool:
+            return self._pool[key]
+
+        store = HybridVectorStore(db_path=self._db_path_for(scope_type, scope_id), ephemeral=False)
+        rag_engine = RAGEngine(store=store)
+        try:
+            doc_rows = store._conn.execute("SELECT doc_id FROM documents").fetchall()
+            for row in doc_rows:
+                cached = store.get_cached_document(row[0])
+                if cached:
+                    overview, _ = cached
+                    rag_engine.session_documents[overview.doc_id] = overview
+        except Exception:
+            pass
+        self._pool[key] = rag_engine
+        return rag_engine
+
+    async def ingest_attachment(
+        self,
+        scope_type: str,
+        scope_id: str,
+        att: Dict[str, Any],
+    ) -> Optional[Any]:
+        p = Path(att["stored_path"])
+        if not p.exists():
+            return None
+        rag_engine = self.get(scope_type, scope_id)
+
+        if DocumentLoader.is_image(p):
+            extracted, conf, _ = await self._media_router.extract_ocr_for_image(p)
+            if not extracted or extracted.startswith("[OCR Engine:") or extracted.startswith("[Error"):
+                return None
+            ctx = AnnotatedContextObject(
+                type="media_context",
+                source=att["original_filename"],
+                method="OCR",
+                confidence=conf,
+                content=extracted,
+                metadata={
+                    "file_type": "image_ocr",
+                    "file_name": att["original_filename"],
+                    "attachment_id": att["id"],
+                    "scope_type": scope_type,
+                    "scope_id": scope_id,
+                },
+            )
+            report = await rag_engine.ingest_document(ctx)
+        else:
+            ctx = await DocumentLoader.load_document_async(p)
+            ctx.source = att["original_filename"]
+            ctx.metadata["file_name"] = att["original_filename"]
+            ctx.metadata["attachment_id"] = att["id"]
+            ctx.metadata["scope_type"] = scope_type
+            ctx.metadata["scope_id"] = scope_id
+            report = await rag_engine.ingest_document(ctx)
+
+        if report:
+            self.db.set_attachment_rag_doc_id(att["id"], report.doc_id)
+        return report
+
+    async def ensure_indexed_and_get_doc_ids(
+        self,
+        scope_type: str,
+        scope_id: str,
+        include_hidden: bool,
+    ) -> List[str]:
+        atts = self.db.list_attachments(scope_type, scope_id, include_hidden=include_hidden)
+        rag_engine = self.get(scope_type, scope_id)
+        doc_ids: List[str] = []
+        for att in atts:
+            doc_id = att.get("rag_doc_id")
+            if doc_id and doc_id in rag_engine.session_documents:
+                if doc_id not in doc_ids:
+                    doc_ids.append(doc_id)
+                continue
+            report = await self.ingest_attachment(scope_type, scope_id, att)
+            if report and report.doc_id not in doc_ids:
+                doc_ids.append(report.doc_id)
+        return doc_ids
+
+    async def retrieve_for_scope(
+        self,
+        scope_type: str,
+        scope_id: str,
+        query: str,
+        mode: str,
+        include_hidden: bool,
+        top_k: int = RAG_TOP_K_DOC_CHUNKS,
+    ) -> List[AnnotatedContextObject]:
+        allowed_doc_ids = await self.ensure_indexed_and_get_doc_ids(
+            scope_type=scope_type,
+            scope_id=scope_id,
+            include_hidden=include_hidden,
+        )
+        if not allowed_doc_ids:
+            return []
+        rag_engine = self.get(scope_type, scope_id)
+        return await rag_engine.retrieve_document_context(
+            query=query,
+            top_k=top_k,
+            allowed_doc_ids=allowed_doc_ids,
+            mode=mode,
+        )
+
+    def remove_doc_if_unreferenced(self, scope_type: str, scope_id: str, doc_id: Optional[str]) -> None:
+        if not doc_id:
+            return
+        remaining = self.db.list_attachments(scope_type, scope_id, include_hidden=True)
+        if any(a.get("rag_doc_id") == doc_id for a in remaining):
+            return
+        rag_engine = self.get(scope_type, scope_id)
+        rag_engine.session_documents.pop(doc_id, None)
+        rag_engine.store.clear_documents(doc_ids=[doc_id], delete_persistent=True)
+
+    def release(self, scope_type: str, scope_id: str) -> None:
+        rag_engine = self._pool.pop((scope_type, scope_id), None)
+        if rag_engine is not None:
+            try:
+                rag_engine.store.close()
+            except Exception:
+                pass
+
+    def close_all(self) -> None:
+        for key in list(self._pool.keys()):
+            self.release(*key)
+
+
+def _build_allowed_origins() -> List[str]:
+    host = os.getenv("AODLF_HOST", DEFAULT_SERVER_HOST).strip() or DEFAULT_SERVER_HOST
+    port = os.getenv("AODLF_PORT", str(DEFAULT_SERVER_PORT)).strip() or str(DEFAULT_SERVER_PORT)
+    origins = {
+        f"http://127.0.0.1:{port}",
+        f"http://localhost:{port}",
+        f"http://{host}:{port}",
+    }
+    extra = os.getenv("AODLF_ALLOWED_ORIGINS", "").strip()
+    if extra:
+        for item in extra.split(","):
+            cleaned = item.strip().rstrip("/")
+            if cleaned:
+                origins.add(cleaned)
+    return sorted(origins)
+
+
+def create_app(
+    db_path: Optional[Path] = None,
+    chat_rag_dir: Optional[Path] = None,
+    uploads_dir: Optional[Path] = None,
+    repo_rag_dir: Optional[Path] = None,
+    classroom_rag_dir: Optional[Path] = None,
+    env_path: Optional[Path] = None,
+) -> FastAPI:
+    env_manager = EnvManager(env_path=env_path)
+    env_manager.load_env()
+    db = Database(
+        db_path=db_path,
+        chat_rag_dir=chat_rag_dir,
+        uploads_dir=uploads_dir,
+        repo_rag_dir=repo_rag_dir,
+        classroom_rag_dir=classroom_rag_dir,
+    )
+    provider_manager = ProviderManager(env_manager=env_manager)
+    chat_pool = ChatOrchestratorPool(db=db, provider_manager=provider_manager)
+    scoped_rag_pool = ScopedRAGPool(db=db)
+    mcp_manager = MCPClientManager()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        yield
+        await mcp_manager.close_all()
+        chat_pool.close_all()
+        scoped_rag_pool.close_all()
+        db.close()
+
+    application = FastAPI(
+        title="Automated Open-Domain Learning Framework (AODLF) Server",
+        description="Organization-scoped AI learning and research server with RBAC, persistent chats, audit logs, and SSE streaming.",
+        version=__version__,
+        lifespan=lifespan,
+    )
+
+    application.state.env_manager = env_manager
+    application.state.db = db
+    application.state.provider_manager = provider_manager
+    application.state.chat_pool = chat_pool
+    application.state.scoped_rag_pool = scoped_rag_pool
+    application.state.mcp_manager = mcp_manager
+
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=_build_allowed_origins(),
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    if WEB_DIR.exists():
+        application.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
+
+    # --- Pydantic Schemas ---
+
+    class RegisterRequest(BaseModel):
+        email: str
+        display_name: str
+        password: str
+        invite_token: Optional[str] = None
+
+    class LoginRequest(BaseModel):
+        email: str
+        password: str
+
+    class WorkspaceCreateRequest(BaseModel):
+        name: str
+
+    class WorkspaceUpdateRequest(BaseModel):
+        name: str
+
+    class ChatCreateRequest(BaseModel):
+        title: Optional[str] = "New Conversation"
+        mode: str = "exploration"
+        workspace_id: Optional[str] = None
+        classroom_id: Optional[str] = None
+        provider_id: Optional[str] = None
+        model_override: Optional[str] = None
+
+    class ClassroomCreateRequest(BaseModel):
+        name: str
+        description: Optional[str] = ""
+        workspace_id: Optional[str] = None
+
+    class ClassroomJoinRequest(BaseModel):
+        join_code: str
+        workspace_id: Optional[str] = None
+
+    class ClassroomUpdateRequest(BaseModel):
+        name: Optional[str] = None
+        description: Optional[str] = None
+
+    class ClassroomWorkspaceRequest(BaseModel):
+        workspace_id: Optional[str] = None
+        clear_workspace: bool = False
+
+    class ClassroomMemberAddRequest(BaseModel):
+        email: str
+        member_role: str = "member"
+
+    class ClassroomMemberRoleRequest(BaseModel):
+        member_role: str
+
+    class ClassroomPostCreateRequest(BaseModel):
+        title: Optional[str] = ""
+        content: str
+        pinned: bool = False
+
+    class ClassroomPostUpdateRequest(BaseModel):
+        title: Optional[str] = None
+        content: Optional[str] = None
+        pinned: Optional[bool] = None
+
+    class ClassroomAiDraftRequest(BaseModel):
+        instruction: str
+        provider_id: Optional[str] = "ollama"
+        model_override: Optional[str] = None
+        publish: bool = False
+
+    class AttachmentVisibilityRequest(BaseModel):
+        visibility: str
+
+    class RepositoryCreateRequest(BaseModel):
+        name: str
+        description: Optional[str] = ""
+        sensitivity: str = "restricted"
+
+    class RepositoryUpdateRequest(BaseModel):
+        name: Optional[str] = None
+        description: Optional[str] = None
+        sensitivity: Optional[str] = None
+
+    class RepositoryPermissionRequest(BaseModel):
+        email: str
+        permission: str = "view"
+
+    class LinkRepositoryRequest(BaseModel):
+        repository_id: str
+
+    class ChatUpdateRequest(BaseModel):
+        title: Optional[str] = None
+        mode: Optional[str] = None
+        workspace_id: Optional[str] = None
+        clear_workspace: bool = False
+        provider_id: Optional[str] = None
+        model_override: Optional[str] = None
+        clear_model_override: bool = False
+
+    class ChatStreamRequest(BaseModel):
+        prompt: str
+        attachment_id: Optional[str] = None
+        attached_file_path: Optional[str] = None
+        provider_id: Optional[str] = None
+        model_override: Optional[str] = None
+        system_prompt: Optional[str] = None
+        learning_mode: Optional[str] = None
+        confirm_low_density_ocr: Optional[bool] = None
+        enable_web_search: bool = False
+
+    class MCPToolCallRequest(BaseModel):
+        arguments: Dict[str, Any] = Field(default_factory=dict)
+
+    class RagIngestRequest(BaseModel):
+        attachment_id: Optional[str] = None
+        file_path: Optional[str] = None
+
+    class PromoteImageRequest(BaseModel):
+        identifier: str
+
+    class AdminCreateUserRequest(BaseModel):
+        email: str
+        display_name: str
+        password: str
+        access_level: int = ACCESS_LEVEL_MEMBER
+
+    class AdminUpdateUserRequest(BaseModel):
+        display_name: Optional[str] = None
+        access_level: Optional[int] = None
+
+    class SuspendUserRequest(BaseModel):
+        reason: Optional[str] = "Suspended by an administrator."
+
+    class CreateInviteRequest(BaseModel):
+        email: str
+        target_access_level: int = ACCESS_LEVEL_LEAD
+
+    class PurgeUsersRequest(BaseModel):
+        user_ids: List[str]
+
+    class ApiKeyUpdateRequest(BaseModel):
+        provider_id: str
+        key_or_url: str
+
+    class PingModelRequest(BaseModel):
+        provider_id: str
+        model_id: Optional[str] = None
+
+    class DefaultProviderRequest(BaseModel):
+        provider_id: Optional[str] = None
+
+    # --- Helper ---
+
+    def _require_owned_chat(chat_id: str, user: Dict[str, Any]) -> Dict[str, Any]:
+        chat = db.get_chat(chat_id)
+        if not chat or chat["owner_id"] != user["id"]:
+            raise HTTPException(status_code=404, detail="Chat not found.")
+        return chat
+
+    def _sanitize_attachment(att: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "id": att["id"],
+            "scope_type": att["scope_type"],
+            "scope_id": att["scope_id"],
+            "original_filename": att["original_filename"],
+            "content_type": att.get("content_type"),
+            "size_bytes": att["size_bytes"],
+            "is_image": bool(att.get("is_image")),
+            "rag_indexed": bool(att.get("rag_indexed")),
+            "visibility": att.get("visibility", "visible"),
+            "created_at": att["created_at"],
+        }
+
+    def _require_classroom_member(
+        classroom_id: str,
+        user: Dict[str, Any],
+        require_manager: bool = False,
+        require_owner: bool = False,
+    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        cr = db.get_classroom(classroom_id)
+        if not cr:
+            raise HTTPException(status_code=404, detail="Classroom not found.")
+        mem = db.get_classroom_membership(classroom_id, user["id"])
+        if not mem:
+            raise HTTPException(status_code=403, detail="You are not a member of this classroom.")
+        role = mem["member_role"]
+        if require_owner and role != "owner":
+            raise HTTPException(status_code=403, detail="Only the classroom owner can perform this action.")
+        if require_manager and role not in ("owner", "moderator"):
+            raise HTTPException(status_code=403, detail="Classroom owner or moderator privileges required.")
+        return cr, mem
+
+    def _require_repository_access(
+        repo_id: str,
+        user: Dict[str, Any],
+        min_permission: str = "view",
+    ) -> Tuple[Dict[str, Any], str]:
+        repo = db.get_repository(repo_id)
+        if not repo:
+            raise HTTPException(status_code=404, detail="Repository not found.")
+        perm = db.get_repository_permission(repo_id, user["id"])
+        if not perm:
+            raise HTTPException(status_code=403, detail="You do not have access to this repository.")
+        rank = {"view": 0, "edit": 1, "owner": 2}
+        if rank.get(perm, -1) < rank.get(min_permission, 0):
+            raise HTTPException(status_code=403, detail=f"Repository '{min_permission}' permission required.")
+        return repo, perm
+
+    async def _collect_shared_rag_for_chat(
+        chat: Dict[str, Any],
+        user: Dict[str, Any],
+        query: str,
+    ) -> List[AnnotatedContextObject]:
+        blocks: List[AnnotatedContextObject] = []
+        mode = chat.get("mode") or "exploration"
+        classroom_id = chat.get("classroom_id")
+        is_cr_manager = False
+
+        if classroom_id:
+            mem = db.get_classroom_membership(classroom_id, user["id"])
+            if mem:
+                is_cr_manager = mem["member_role"] in ("owner", "moderator")
+                blocks.extend(
+                    await scoped_rag_pool.retrieve_for_scope(
+                        scope_type="classroom",
+                        scope_id=classroom_id,
+                        query=query,
+                        mode=mode,
+                        include_hidden=is_cr_manager,
+                        top_k=RAG_TOP_K_DOC_CHUNKS,
+                    )
+                )
+
+        # Gather linked repositories (chat-linked + classroom-linked, deduplicated by repo_id)
+        linked_repos: Dict[str, Dict[str, Any]] = {}
+        for r in db.list_chat_repositories(chat["id"]):
+            linked_repos[r["id"]] = r
+        if classroom_id:
+            for r in db.list_classroom_repositories(classroom_id):
+                linked_repos[r["id"]] = r
+
+        for rid in linked_repos:
+            perm = db.get_repository_permission(rid, user["id"])
+            # For classroom-linked repos, classroom members can read visible items;
+            # hidden items require repo owner/edit (or classroom manager if they also have repo perm)
+            include_hidden = perm in ("owner", "edit")
+            if perm or classroom_id:
+                blocks.extend(
+                    await scoped_rag_pool.retrieve_for_scope(
+                        scope_type="repository",
+                        scope_id=rid,
+                        query=query,
+                        mode=mode,
+                        include_hidden=include_hidden,
+                        top_k=RAG_TOP_K_DOC_CHUNKS,
+                    )
+                )
+
+        blocks.sort(key=lambda b: b.confidence, reverse=True)
+        return blocks[: RAG_TOP_K_DOC_CHUNKS * 2]
+
+    async def _count_shared_rag_docs_for_chat(
+        chat: Dict[str, Any],
+        user: Dict[str, Any],
+    ) -> Tuple[int, int]:
+        classroom_docs = 0
+        repo_docs = 0
+        classroom_id = chat.get("classroom_id")
+        if classroom_id:
+            mem = db.get_classroom_membership(classroom_id, user["id"])
+            if mem:
+                is_cr_manager = mem["member_role"] in ("owner", "moderator")
+                doc_ids = await scoped_rag_pool.ensure_indexed_and_get_doc_ids(
+                    "classroom", classroom_id, include_hidden=is_cr_manager
+                )
+                classroom_docs = len(doc_ids)
+
+        linked_repo_ids = {r["id"] for r in db.list_chat_repositories(chat["id"])}
+        if classroom_id:
+            linked_repo_ids.update(r["id"] for r in db.list_classroom_repositories(classroom_id))
+        for rid in linked_repo_ids:
+            perm = db.get_repository_permission(rid, user["id"])
+            if perm or classroom_id:
+                doc_ids = await scoped_rag_pool.ensure_indexed_and_get_doc_ids(
+                    "repository", rid, include_hidden=(perm in ("owner", "edit"))
+                )
+                repo_docs += len(doc_ids)
+        return classroom_docs, repo_docs
+
+    def _resolve_attachment_for_scope(
+        attachment_id: str,
+        scope_type: str,
+        scope_id: str,
+        user: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        att = db.get_attachment(attachment_id)
+        if (
+            not att
+            or att["owner_id"] != user["id"]
+            or att["scope_type"] != scope_type
+            or att["scope_id"] != scope_id
+        ):
+            raise HTTPException(status_code=404, detail="Attachment not found.")
+        if not Path(att["stored_path"]).exists():
+            raise HTTPException(status_code=404, detail="Uploaded file is no longer available on server.")
+        return att
+
+    async def _save_upload_file(
+        upload: UploadFile,
+        scope_type: str,
+        scope_id: str,
+    ) -> Tuple[Path, str, int, bool]:
+        raw_name = Path(upload.filename or "upload.bin").name
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", raw_name).strip("._")
+        ext = Path(raw_name).suffix.lower()
+        if not safe_name:
+            safe_name = f"file{ext}"
+        elif ext and not safe_name.lower().endswith(ext):
+            safe_name = f"{safe_name}{ext}"
+
+        allowed_exts = DocumentLoader.IMAGE_EXTENSIONS | DocumentLoader.DOC_EXTENSIONS
+        if ext not in allowed_exts:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported file type '{ext or '(none)'}'. Supported: {', '.join(sorted(allowed_exts))}",
+            )
+
+        data = await upload.read()
+        size_bytes = len(data)
+        if size_bytes == 0:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+        if size_bytes > MAX_UPLOAD_SIZE_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"File exceeds the {MAX_UPLOAD_SIZE_BYTES // (1024 * 1024)} MB upload limit.",
+            )
+
+        dest_dir = db.uploads_dir / f"{scope_type}s" / scope_id
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = (dest_dir / f"{uuid.uuid4().hex[:12]}_{safe_name}").resolve()
+        dest_path.write_bytes(data)
+        is_image = ext in DocumentLoader.IMAGE_EXTENSIONS
+        return dest_path, raw_name, size_bytes, is_image
+
+    async def _ensure_chat_configured(
+        orch: BackendOrchestrator,
+        chat: Dict[str, Any],
+        provider_id: Optional[str] = None,
+        model_override: Optional[str] = None,
+        system_prompt: Optional[str] = None,
+        learning_mode: Optional[str] = None,
+    ):
+        clean_req_pid = (provider_id or "").strip()
+        clean_chat_pid = (chat.get("provider_id") or "").strip()
+        target_provider_id = clean_req_pid or clean_chat_pid or (await provider_manager.resolve_default_provider_id()) or ""
+        if not target_provider_id:
+            raise HTTPException(
+                status_code=503,
+                detail="No LLM provider is configured on this server. Ask an administrator to configure a provider in Admin Settings → Models & Ping.",
+            )
+
+        provider = provider_manager.get_provider(target_provider_id)
+        if not provider:
+            raise HTTPException(status_code=400, detail=f"Provider '{target_provider_id}' is not supported.")
+
+        is_mock = getattr(provider, "provider_id", None) == "mock"
+        if not is_mock:
+            p_status = env_manager.get_provider_status(target_provider_id)
+            if not p_status.configured:
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"Provider '{target_provider_id}' is not configured on this server. Select a connected provider or configure it in Admin Settings → Models & Ping.",
+                )
+
+        ok, conn_msg = await provider.test_connection()
+        if not ok:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Cannot connect to provider '{target_provider_id}': {conn_msg}. Switch to a connected provider or check server settings.",
+            )
+
+        effective_override = model_override if model_override is not None else chat.get("model_override")
+        clean_override = (
+            None
+            if (not effective_override or effective_override.lower() in ("auto", "smart", "reset"))
+            else effective_override
+        )
+        effective_mode = learning_mode or chat.get("mode") or "exploration"
+
+        if not orch.tier_assignment or orch.session_state.active_provider_id != target_provider_id:
+            models = await provider.list_models()
+            eligible = [m for m in models if SmartModelAssigner.is_eligible_model(m)]
+            if not eligible and not clean_override:
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"Provider '{target_provider_id}' is connected, but no chat models are available. Pull/enable a model on the server or pick another provider.",
+                )
+            specs = SystemScanner.scan()
+            tier_assign = SmartModelAssigner.assign_tiers(models, target_provider_id, specs)
+            orch.configure_session(
+                provider_id=target_provider_id,
+                tier_assignment=tier_assign,
+                override_model=clean_override,
+                system_prompt=system_prompt,
+                learning_mode=effective_mode,
+            )
+        else:
+            if model_override is not None:
+                if model_override.lower() in ("auto", "smart", "reset", ""):
+                    orch.router.clear_override()
+                    orch.session_state.override_model = None
+                else:
+                    orch.router.set_override_model(model_override)
+                    orch.session_state.override_model = model_override
+            if learning_mode:
+                try:
+                    orch.set_learning_mode(learning_mode)
+                except ValueError as ve:
+                    raise HTTPException(status_code=400, detail=str(ve))
+        return provider
+
+    # --- Multi-Page Web UI & Health ---
+
+    def _serve_page(filename: str):
+        page_path = WEB_DIR / filename
+        if not page_path.exists():
+            return JSONResponse({"framework": "AODLF", "version": __version__, "detail": f"Page '{filename}' not found."})
+        return FileResponse(str(page_path))
+
+    @application.get("/", include_in_schema=False)
+    async def serve_web_root(invite: Optional[str] = Query(default=None)):
+        if invite:
+            return RedirectResponse(url=f"/login?invite={invite}", status_code=302)
+        return RedirectResponse(url="/classroom", status_code=302)
+
+    @application.get("/login", include_in_schema=False)
+    async def serve_login_page():
+        return _serve_page("login.html")
+
+    @application.get("/suspended", include_in_schema=False)
+    async def serve_suspended_page():
+        return _serve_page("suspended.html")
+
+    @application.get("/classroom", include_in_schema=False)
+    @application.get("/classroom/{subpath:path}", include_in_schema=False)
+    async def serve_classroom_page(subpath: str = ""):
+        return _serve_page("classroom.html")
+
+    @application.get("/repositories", include_in_schema=False)
+    @application.get("/repositories/{subpath:path}", include_in_schema=False)
+    async def serve_repositories_page(subpath: str = ""):
+        return _serve_page("repositories.html")
+
+    @application.get("/research", include_in_schema=False)
+    @application.get("/research/{subpath:path}", include_in_schema=False)
+    async def serve_research_page(subpath: str = ""):
+        return _serve_page("research.html")
+
+    @application.get("/admin", include_in_schema=False)
+    @application.get("/admin/{subpath:path}", include_in_schema=False)
+    async def serve_admin_page(subpath: str = ""):
+        return _serve_page("admin.html")
+
+    @application.get("/health")
+    async def health_check():
+        return {"status": "online", "framework": "AODLF", "version": __version__}
+
+    # --- Public Org & Auth Endpoints ---
+
+    @application.get("/api/org/public")
+    async def get_public_org_info():
+        org = db.get_org_settings()
+        return {
+            "org_name": org["org_name"],
+            "role_labels": org["role_labels"],
+            "allow_self_signup": org["allow_self_signup"],
+            "allow_client_local_models": org["allow_client_local_models"],
+            "monitoring_notice": org["monitoring_notice"],
+        }
+
+    @application.get("/api/auth/invite/{token}")
+    async def inspect_invite(token: str):
+        inv = db.get_invite_by_token(token)
+        if not inv:
+            raise HTTPException(status_code=404, detail="Invite not found.")
+        org = db.get_org_settings()
+        lvl_str = str(inv["target_access_level"])
+        return {
+            "valid": inv["status"] == "pending",
+            "status": inv["status"],
+            "email": inv["email"],
+            "target_access_level": inv["target_access_level"],
+            "target_role_label": org["role_labels"].get(lvl_str, f"Level {lvl_str}"),
+            "expires_at": inv["expires_at"],
+        }
+
+    @application.post("/api/auth/register")
+    async def register_user(req: RegisterRequest):
+        org = db.get_org_settings()
+        clean_email = req.email.strip().lower()
+        if "@" not in clean_email or "." not in clean_email.split("@")[-1]:
+            raise HTTPException(status_code=400, detail="Please enter a valid email address.")
+
+        invite_record = None
+        if req.invite_token:
+            invite_record = db.get_invite_by_token(req.invite_token)
+            if not invite_record or invite_record["status"] != "pending":
+                raise HTTPException(status_code=400, detail="Invite link is invalid, expired, or already used.")
+            if invite_record["email"] != clean_email:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Registration email must match the invited email address.",
+                )
+            target_level = int(invite_record["target_access_level"])
+        else:
+            if not org["allow_self_signup"]:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Self-registration is currently disabled. Ask an administrator for an invite.",
+                )
+            target_level = ACCESS_LEVEL_MEMBER
+
+        try:
+            pw_hash = hash_password(req.password)
+            user = db.create_user(
+                email=clean_email,
+                display_name=req.display_name,
+                password_hash=pw_hash,
+                access_level=target_level,
+            )
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+
+        if invite_record:
+            db.mark_invite_accepted(invite_record["id"])
+            db.log_audit(
+                actor_id=user["id"],
+                actor_email=user["email"],
+                actor_level=target_level,
+                action="user_registered_via_invite",
+                target_type="user",
+                target_id=user["id"],
+                details={"invite_id": invite_record["id"], "access_level": target_level},
+            )
+        else:
+            db.log_audit(
+                actor_id=user["id"],
+                actor_email=user["email"],
+                actor_level=target_level,
+                action="user_signup",
+                target_type="user",
+                target_id=user["id"],
+                details={"access_level": target_level},
+            )
+
+        token = create_access_token(user)
+        return {
+            "access_token": token,
+            "token_type": "bearer",
+            "user": sanitize_user(user, org["role_labels"]),
+            "org": org,
+        }
+
+    @application.post("/api/auth/login")
+    async def login_user(req: LoginRequest):
+        clean_email = req.email.strip().lower()
+        user = db.get_user_by_email(clean_email)
+        org = db.get_org_settings()
+
+        if not user or user["status"] == "deleted":
+            dummy_verify(req.password)
+            db.log_audit(
+                actor_id="anonymous",
+                actor_email=clean_email,
+                action="login_failed",
+                target_type="user",
+                target_id=user["id"] if user else None,
+                details={"reason": "unknown_or_deleted"},
+            )
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password.")
+
+        if int(user["access_level"]) == ACCESS_LEVEL_ROOT:
+            db.log_audit(
+                actor_id=user["id"],
+                actor_email=user["email"],
+                actor_level=ACCESS_LEVEL_ROOT,
+                action="login_blocked_root_web",
+                target_type="user",
+                target_id=user["id"],
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": "ROOT_WEB_DISABLED",
+                    "detail": "Level 0 Root accounts cannot log in through the web interface. Use server/root_ctl.py.",
+                },
+            )
+
+        # Verify password BEFORE revealing account suspension status
+        if not verify_password(req.password, user["password_hash"]):
+            db.log_audit(
+                actor_id=user["id"],
+                actor_email=user["email"],
+                actor_level=int(user["access_level"]),
+                action="login_failed",
+                target_type="user",
+                target_id=user["id"],
+                details={"reason": "invalid_password"},
+            )
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password.")
+
+        if user["status"] == "suspended":
+            db.log_audit(
+                actor_id=user["id"],
+                actor_email=user["email"],
+                actor_level=int(user["access_level"]),
+                action="login_blocked_suspended",
+                target_type="user",
+                target_id=user["id"],
+                details={"reason": user.get("suspended_reason")},
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": "ACCOUNT_SUSPENDED",
+                    "detail": "Your account has been suspended by an administrator.",
+                    "reason": user.get("suspended_reason") or "Suspended by an administrator.",
+                    "suspended_at": user.get("suspended_at"),
+                },
+            )
+
+        db.log_audit(
+            actor_id=user["id"],
+            actor_email=user["email"],
+            actor_level=int(user["access_level"]),
+            action="user_login",
+            target_type="user",
+            target_id=user["id"],
+        )
+        token = create_access_token(user)
+        return {
+            "access_token": token,
+            "token_type": "bearer",
+            "user": sanitize_user(user, org["role_labels"]),
+            "org": org,
+        }
+
+    @application.get("/api/auth/me")
+    async def get_me(user: Dict[str, Any] = Depends(get_current_user)):
+        org = db.get_org_settings()
+        return {"user": sanitize_user(user, org["role_labels"]), "org": org}
+
+    @application.post("/api/auth/logout")
+    async def logout_user(user: Dict[str, Any] = Depends(get_current_user)):
+        db.bump_token_version(user["id"])
+        db.log_audit(
+            actor_id=user["id"],
+            actor_email=user["email"],
+            actor_level=int(user["access_level"]),
+            action="user_logout",
+            target_type="user",
+            target_id=user["id"],
+        )
+        return {"ok": True}
+
+    # --- Workspaces (UI sorting containers only) ---
+
+    @application.get("/api/workspaces")
+    async def list_workspaces(user: Dict[str, Any] = Depends(get_current_user)):
+        return db.list_workspaces(user["id"])
+
+    @application.post("/api/workspaces")
+    async def create_workspace(req: WorkspaceCreateRequest, user: Dict[str, Any] = Depends(get_current_user)):
+        ws = db.create_workspace(owner_id=user["id"], name=req.name)
+        db.log_audit(
+            actor_id=user["id"],
+            actor_email=user["email"],
+            actor_level=int(user["access_level"]),
+            action="workspace_created",
+            target_type="workspace",
+            target_id=ws["id"],
+            details={"name": ws["name"]},
+        )
+        return ws
+
+    @application.patch("/api/workspaces/{workspace_id}")
+    async def rename_workspace(
+        workspace_id: str,
+        req: WorkspaceUpdateRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        try:
+            ws = db.update_workspace(workspace_id=workspace_id, owner_id=user["id"], name=req.name)
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+        if not ws:
+            raise HTTPException(status_code=404, detail="Workspace not found.")
+        return ws
+
+    @application.delete("/api/workspaces/{workspace_id}")
+    async def delete_workspace(workspace_id: str, user: Dict[str, Any] = Depends(get_current_user)):
+        deleted = db.delete_workspace(workspace_id=workspace_id, owner_id=user["id"])
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Workspace not found.")
+        db.log_audit(
+            actor_id=user["id"],
+            actor_email=user["email"],
+            actor_level=int(user["access_level"]),
+            action="workspace_deleted",
+            target_type="workspace",
+            target_id=workspace_id,
+        )
+        return {"deleted": True}
+
+    # --- Classrooms (Spaces + Main Channel + Visibility Resources) ---
+
+    @application.get("/api/classrooms")
+    async def list_my_classrooms(user: Dict[str, Any] = Depends(get_current_user)):
+        rows = db.list_user_classrooms(user["id"])
+        out = []
+        for r in rows:
+            item = dict(r)
+            if item.get("member_role") not in ("owner", "moderator"):
+                item.pop("join_code", None)
+            out.append(item)
+        return out
+
+    @application.post("/api/classrooms")
+    async def create_classroom(req: ClassroomCreateRequest, user: Dict[str, Any] = Depends(get_current_user)):
+        is_official = int(user["access_level"]) <= ACCESS_LEVEL_LEAD
+        try:
+            cr = db.create_classroom(
+                creator_id=user["id"],
+                name=req.name,
+                description=req.description or "",
+                is_official=is_official,
+                workspace_id=req.workspace_id,
+            )
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+        db.log_audit(
+            actor_id=user["id"],
+            actor_email=user["email"],
+            actor_level=int(user["access_level"]),
+            action="classroom_created",
+            target_type="classroom",
+            target_id=cr["id"],
+            details={"name": cr["name"], "is_official": is_official},
+        )
+        mem = db.get_classroom_membership(cr["id"], user["id"]) or {}
+        return {**cr, "member_role": mem.get("member_role", "owner"), "workspace_id": mem.get("workspace_id")}
+
+    @application.post("/api/classrooms/join")
+    async def join_classroom_by_code(req: ClassroomJoinRequest, user: Dict[str, Any] = Depends(get_current_user)):
+        cr = db.get_classroom_by_join_code(req.join_code)
+        if not cr:
+            raise HTTPException(status_code=404, detail="Invalid classroom join code.")
+        try:
+            mem = db.add_classroom_member(
+                classroom_id=cr["id"],
+                user_id=user["id"],
+                member_role="member",
+                workspace_id=req.workspace_id,
+            )
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+        db.log_audit(
+            actor_id=user["id"],
+            actor_email=user["email"],
+            actor_level=int(user["access_level"]),
+            action="classroom_joined",
+            target_type="classroom",
+            target_id=cr["id"],
+            details={"name": cr["name"]},
+        )
+        res = dict(cr)
+        if mem.get("member_role") not in ("owner", "moderator"):
+            res.pop("join_code", None)
+        return {**res, "member_role": mem["member_role"], "workspace_id": mem.get("workspace_id")}
+
+    @application.get("/api/classrooms/{classroom_id}")
+    async def get_classroom_detail(classroom_id: str, user: Dict[str, Any] = Depends(get_current_user)):
+        cr, mem = _require_classroom_member(classroom_id, user)
+        is_manager = mem["member_role"] in ("owner", "moderator")
+        cr_out = dict(cr)
+        if not is_manager:
+            cr_out.pop("join_code", None)
+
+        members = db.list_classroom_members(classroom_id)
+        posts = db.list_classroom_posts(classroom_id)
+        resources = [
+            _sanitize_attachment(a)
+            for a in db.list_attachments("classroom", classroom_id, include_hidden=is_manager)
+        ]
+        chats = db.list_classroom_chats(classroom_id, user["id"])
+        return {
+            "classroom": cr_out,
+            "membership": mem,
+            "members": members,
+            "posts": posts,
+            "resources": resources,
+            "chats": chats,
+        }
+
+    @application.patch("/api/classrooms/{classroom_id}")
+    async def update_classroom(
+        classroom_id: str,
+        req: ClassroomUpdateRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        _require_classroom_member(classroom_id, user, require_owner=True)
+        updated = db.update_classroom(classroom_id, name=req.name, description=req.description)
+        db.log_audit(
+            actor_id=user["id"],
+            actor_email=user["email"],
+            actor_level=int(user["access_level"]),
+            action="classroom_updated",
+            target_type="classroom",
+            target_id=classroom_id,
+            details={"name": updated["name"] if updated else None},
+        )
+        return updated
+
+    @application.patch("/api/classrooms/{classroom_id}/workspace")
+    async def assign_classroom_workspace(
+        classroom_id: str,
+        req: ClassroomWorkspaceRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        _require_classroom_member(classroom_id, user)
+        ws_val = None if req.clear_workspace else (req.workspace_id or None)
+        try:
+            mem = db.update_classroom_member_workspace(classroom_id, user["id"], ws_val)
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+        return mem
+
+    @application.delete("/api/classrooms/{classroom_id}")
+    async def delete_classroom(classroom_id: str, user: Dict[str, Any] = Depends(get_current_user)):
+        cr = db.get_classroom(classroom_id)
+        if not cr:
+            raise HTTPException(status_code=404, detail="Classroom not found.")
+        mem = db.get_classroom_membership(classroom_id, user["id"])
+        is_owner = mem is not None and mem["member_role"] == "owner"
+        if not is_owner and int(user["access_level"]) != ACCESS_LEVEL_ADMIN:
+            raise HTTPException(status_code=403, detail="Only the classroom owner or an Admin can delete this classroom.")
+
+        # Release any pooled orchestrator handles for chats inside this classroom before deleting files
+        for cid in list(chat_pool._pool.keys()):
+            ch = db.get_chat(cid)
+            if ch and ch.get("classroom_id") == classroom_id:
+                chat_pool.release(cid)
+        scoped_rag_pool.release("classroom", classroom_id)
+
+        deleted_chat_ids = db.delete_classroom(classroom_id)
+        db.log_audit(
+            actor_id=user["id"],
+            actor_email=user["email"],
+            actor_level=int(user["access_level"]),
+            action="classroom_deleted",
+            target_type="classroom",
+            target_id=classroom_id,
+            details={"name": cr["name"], "deleted_chats": len(deleted_chat_ids)},
+        )
+        return {"deleted": True, "deleted_chats": len(deleted_chat_ids)}
+
+    @application.post("/api/classrooms/{classroom_id}/members")
+    async def add_classroom_member_by_email(
+        classroom_id: str,
+        req: ClassroomMemberAddRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        _require_classroom_member(classroom_id, user, require_manager=True)
+        target = db.get_user_by_email(req.email)
+        if not target or target["status"] == "deleted" or int(target["access_level"]) == ACCESS_LEVEL_ROOT:
+            raise HTTPException(status_code=404, detail="Target user not found.")
+        mem = db.add_classroom_member(classroom_id, target["id"], member_role=req.member_role)
+        db.log_audit(
+            actor_id=user["id"],
+            actor_email=user["email"],
+            actor_level=int(user["access_level"]),
+            action="classroom_member_added",
+            target_type="classroom",
+            target_id=classroom_id,
+            details={"member_email": target["email"], "member_role": mem["member_role"]},
+        )
+        return mem
+
+    @application.patch("/api/classrooms/{classroom_id}/members/{target_user_id}")
+    async def update_classroom_member_role(
+        classroom_id: str,
+        target_user_id: str,
+        req: ClassroomMemberRoleRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        _require_classroom_member(classroom_id, user, require_owner=True)
+        try:
+            updated = db.update_classroom_member_role(classroom_id, target_user_id, req.member_role)
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+        if not updated:
+            raise HTTPException(status_code=404, detail="Member not found.")
+        return updated
+
+    @application.delete("/api/classrooms/{classroom_id}/members/{target_user_id}")
+    async def remove_classroom_member(
+        classroom_id: str,
+        target_user_id: str,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        if target_user_id == user["id"]:
+            _require_classroom_member(classroom_id, user)
+        else:
+            _require_classroom_member(classroom_id, user, require_owner=True)
+        removed = db.remove_classroom_member(classroom_id, target_user_id)
+        if not removed:
+            raise HTTPException(status_code=400, detail="Cannot remove classroom owner or member not found.")
+        return {"removed": True}
+
+    @application.get("/api/classrooms/{classroom_id}/posts")
+    async def list_classroom_posts(classroom_id: str, user: Dict[str, Any] = Depends(get_current_user)):
+        _require_classroom_member(classroom_id, user)
+        return db.list_classroom_posts(classroom_id)
+
+    @application.post("/api/classrooms/{classroom_id}/posts")
+    async def create_classroom_post(
+        classroom_id: str,
+        req: ClassroomPostCreateRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        _require_classroom_member(classroom_id, user, require_manager=True)
+        if not (req.content or "").strip():
+            raise HTTPException(status_code=400, detail="Post content cannot be empty.")
+        post = db.create_classroom_post(
+            classroom_id=classroom_id,
+            author_id=user["id"],
+            title=req.title or "",
+            content=req.content,
+            pinned=req.pinned,
+            created_by_ai=False,
+        )
+        db.log_audit(
+            actor_id=user["id"],
+            actor_email=user["email"],
+            actor_level=int(user["access_level"]),
+            action="classroom_post_created",
+            target_type="classroom_post",
+            target_id=post["id"],
+            details={"classroom_id": classroom_id, "pinned": bool(req.pinned)},
+        )
+        return post
+
+    @application.patch("/api/classrooms/{classroom_id}/posts/{post_id}")
+    async def update_classroom_post(
+        classroom_id: str,
+        post_id: str,
+        req: ClassroomPostUpdateRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        _require_classroom_member(classroom_id, user, require_manager=True)
+        updated = db.update_classroom_post(
+            post_id=post_id,
+            classroom_id=classroom_id,
+            title=req.title,
+            content=req.content,
+            pinned=req.pinned,
+        )
+        if not updated:
+            raise HTTPException(status_code=404, detail="Post not found.")
+        return updated
+
+    @application.delete("/api/classrooms/{classroom_id}/posts/{post_id}")
+    async def delete_classroom_post(
+        classroom_id: str,
+        post_id: str,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        _require_classroom_member(classroom_id, user, require_manager=True)
+        if not db.delete_classroom_post(post_id, classroom_id):
+            raise HTTPException(status_code=404, detail="Post not found.")
+        return {"deleted": True}
+
+    @application.post("/api/classrooms/{classroom_id}/posts/ai-draft")
+    async def ai_draft_classroom_post(
+        classroom_id: str,
+        req: ClassroomAiDraftRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        cr, _mem = _require_classroom_member(classroom_id, user, require_manager=True)
+        provider_id = req.provider_id or "ollama"
+        provider = provider_manager.get_provider(provider_id)
+        if not provider:
+            raise HTTPException(status_code=400, detail=f"Provider '{provider_id}' is not available.")
+
+        target_model = req.model_override
+        if not target_model:
+            models = await provider.list_models()
+            specs = SystemScanner.scan()
+            ta = SmartModelAssigner.assign_tiers(models, provider_id, specs)
+            target_model = ta.basic_model
+        if not target_model:
+            raise HTTPException(status_code=400, detail=f"No generative model available on '{provider_id}'.")
+
+        recent_posts = db.list_classroom_posts(classroom_id)[:5]
+        recent_summary = "\n".join(
+            f"- {p.get('title') or 'Notice'}: {p.get('content', '')[:160]}" for p in recent_posts
+        )
+        sys_msg = Message(
+            role="system",
+            content=(
+                "You help classroom instructors and moderators write clear, concise Main Channel "
+                "announcements/notices. Return the notice directly without filler."
+            ),
+        )
+        usr_msg = Message(
+            role="user",
+            content=(
+                f"Classroom: {cr['name']}\n"
+                f"Description: {cr.get('description') or 'N/A'}\n"
+                f"Recent Main Channel posts:\n{recent_summary or '(none)'}\n\n"
+                f"Instruction: {req.instruction}"
+            ),
+        )
+
+        chunks: List[str] = []
+        async for chunk in provider.generate_stream(messages=[sys_msg, usr_msg], model=target_model):
+            if chunk.event_type == "content_delta":
+                chunks.append(chunk.content)
+            elif chunk.event_type == "error":
+                raise HTTPException(status_code=502, detail=chunk.content)
+
+        draft_text = "".join(chunks).strip()
+        created_post = None
+        if req.publish and draft_text:
+            created_post = db.create_classroom_post(
+                classroom_id=classroom_id,
+                author_id=user["id"],
+                title="AI Notice",
+                content=draft_text,
+                pinned=False,
+                created_by_ai=True,
+            )
+        return {"draft": draft_text, "model": target_model, "post": created_post}
+
+    @application.get("/api/classrooms/{classroom_id}/attachments")
+    async def list_classroom_attachments(classroom_id: str, user: Dict[str, Any] = Depends(get_current_user)):
+        _cr, mem = _require_classroom_member(classroom_id, user)
+        is_manager = mem["member_role"] in ("owner", "moderator")
+        rows = db.list_attachments("classroom", classroom_id, include_hidden=is_manager)
+        return [_sanitize_attachment(r) for r in rows]
+
+    @application.post("/api/classrooms/{classroom_id}/attachments")
+    async def upload_classroom_attachment(
+        classroom_id: str,
+        file: UploadFile = File(...),
+        visibility: str = Form(default="visible"),
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        _require_classroom_member(classroom_id, user, require_manager=True)
+        clean_vis = visibility if visibility in ("visible", "hidden") else "visible"
+        stored_path, original_name, size_bytes, is_image = await _save_upload_file(
+            file, scope_type="classroom", scope_id=classroom_id
+        )
+        att = db.create_attachment(
+            owner_id=user["id"],
+            scope_type="classroom",
+            scope_id=classroom_id,
+            original_filename=original_name,
+            stored_path=str(stored_path),
+            content_type=file.content_type,
+            size_bytes=size_bytes,
+            is_image=is_image,
+            rag_indexed=False,
+            visibility=clean_vis,
+        )
+        # Index ONCE into shared classroom RAG store
+        try:
+            report = await scoped_rag_pool.ingest_attachment("classroom", classroom_id, att)
+            if report:
+                att = db.get_attachment(att["id"]) or att
+        except Exception:
+            pass
+        db.log_audit(
+            actor_id=user["id"],
+            actor_email=user["email"],
+            actor_level=int(user["access_level"]),
+            action="classroom_resource_uploaded",
+            target_type="attachment",
+            target_id=att["id"],
+            details={"classroom_id": classroom_id, "filename": original_name, "visibility": clean_vis},
+        )
+        return {"attachment": _sanitize_attachment(att)}
+
+    @application.patch("/api/classrooms/{classroom_id}/attachments/{attachment_id}")
+    async def update_classroom_attachment_visibility(
+        classroom_id: str,
+        attachment_id: str,
+        req: AttachmentVisibilityRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        _require_classroom_member(classroom_id, user, require_manager=True)
+        att = db.get_attachment(attachment_id)
+        if not att or att["scope_type"] != "classroom" or att["scope_id"] != classroom_id:
+            raise HTTPException(status_code=404, detail="Classroom resource not found.")
+        try:
+            updated = db.update_attachment_visibility(attachment_id, req.visibility)
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+        db.log_audit(
+            actor_id=user["id"],
+            actor_email=user["email"],
+            actor_level=int(user["access_level"]),
+            action="classroom_resource_visibility_changed",
+            target_type="attachment",
+            target_id=attachment_id,
+            details={"classroom_id": classroom_id, "visibility": req.visibility},
+        )
+        return _sanitize_attachment(updated)  # type: ignore[arg-type]
+
+    @application.delete("/api/classrooms/{classroom_id}/attachments/{attachment_id}")
+    async def delete_classroom_attachment(
+        classroom_id: str,
+        attachment_id: str,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        _require_classroom_member(classroom_id, user, require_manager=True)
+        att = db.get_attachment(attachment_id)
+        if not att or att["scope_type"] != "classroom" or att["scope_id"] != classroom_id:
+            raise HTTPException(status_code=404, detail="Classroom resource not found.")
+        rag_doc_id = att.get("rag_doc_id")
+        deleted = db.delete_attachment(attachment_id, owner_id=None)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Classroom resource not found.")
+        scoped_rag_pool.remove_doc_if_unreferenced("classroom", classroom_id, rag_doc_id)
+        db.log_audit(
+            actor_id=user["id"],
+            actor_email=user["email"],
+            actor_level=int(user["access_level"]),
+            action="classroom_resource_deleted",
+            target_type="attachment",
+            target_id=attachment_id,
+            details={"classroom_id": classroom_id},
+        )
+        return {"deleted": True}
+
+    @application.get("/api/classrooms/{classroom_id}/repositories")
+    async def list_classroom_linked_repositories(classroom_id: str, user: Dict[str, Any] = Depends(get_current_user)):
+        _require_classroom_member(classroom_id, user)
+        return db.list_classroom_repositories(classroom_id)
+
+    @application.post("/api/classrooms/{classroom_id}/repositories")
+    async def link_repository_to_classroom(
+        classroom_id: str,
+        req: LinkRepositoryRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        cr, _mem = _require_classroom_member(classroom_id, user, require_manager=True)
+        repo, _perm = _require_repository_access(req.repository_id, user, min_permission="view")
+
+        # Student/Member restriction: Member-created repositories can only be linked to classrooms created by that member
+        if not repo.get("is_org_repo") and int(repo.get("owner_access_level", 3)) >= ACCESS_LEVEL_MEMBER:
+            if cr["creator_id"] != repo["owner_id"]:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Member-created repositories can only be linked to classrooms created by that member.",
+                )
+
+        link = db.link_repository_to_classroom(classroom_id, req.repository_id, user["id"])
+        db.log_audit(
+            actor_id=user["id"],
+            actor_email=user["email"],
+            actor_level=int(user["access_level"]),
+            action="classroom_repository_linked",
+            target_type="classroom",
+            target_id=classroom_id,
+            details={"repository_id": req.repository_id, "repo_name": repo["name"]},
+        )
+        return link
+
+    @application.delete("/api/classrooms/{classroom_id}/repositories/{repo_id}")
+    async def unlink_repository_from_classroom(
+        classroom_id: str,
+        repo_id: str,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        _require_classroom_member(classroom_id, user, require_manager=True)
+        db.unlink_repository_from_classroom(classroom_id, repo_id)
+        return {"unlinked": True}
+
+    # --- Repositories (Shared Resource Collections) ---
+
+    @application.get("/api/repositories")
+    async def list_my_repositories(user: Dict[str, Any] = Depends(get_current_user)):
+        return db.list_user_repositories(user["id"])
+
+    @application.post("/api/repositories")
+    async def create_repository(req: RepositoryCreateRequest, user: Dict[str, Any] = Depends(get_current_user)):
+        is_org_repo = int(user["access_level"]) <= ACCESS_LEVEL_LEAD
+        repo = db.create_repository(
+            owner_id=user["id"],
+            name=req.name,
+            description=req.description or "",
+            sensitivity=req.sensitivity,
+            is_org_repo=is_org_repo,
+        )
+        db.log_audit(
+            actor_id=user["id"],
+            actor_email=user["email"],
+            actor_level=int(user["access_level"]),
+            action="repository_created",
+            target_type="repository",
+            target_id=repo["id"],
+            details={"name": repo["name"], "sensitivity": repo["sensitivity"], "is_org_repo": is_org_repo},
+        )
+        return {**repo, "permission": "owner"}
+
+    @application.get("/api/repositories/{repo_id}")
+    async def get_repository_detail(repo_id: str, user: Dict[str, Any] = Depends(get_current_user)):
+        repo, perm = _require_repository_access(repo_id, user, min_permission="view")
+        include_hidden = perm in ("owner", "edit")
+        resources = [
+            _sanitize_attachment(a)
+            for a in db.list_attachments("repository", repo_id, include_hidden=include_hidden)
+        ]
+        permissions = db.list_repository_permissions(repo_id) if perm == "owner" else []
+        return {
+            "repository": repo,
+            "permission": perm,
+            "resources": resources,
+            "permissions": permissions,
+        }
+
+    @application.patch("/api/repositories/{repo_id}")
+    async def update_repository(
+        repo_id: str,
+        req: RepositoryUpdateRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        _require_repository_access(repo_id, user, min_permission="owner")
+        updated = db.update_repository(repo_id, name=req.name, description=req.description, sensitivity=req.sensitivity)
+        db.log_audit(
+            actor_id=user["id"],
+            actor_email=user["email"],
+            actor_level=int(user["access_level"]),
+            action="repository_updated",
+            target_type="repository",
+            target_id=repo_id,
+            details={"name": updated["name"] if updated else None, "sensitivity": updated["sensitivity"] if updated else None},
+        )
+        return updated
+
+    @application.delete("/api/repositories/{repo_id}")
+    async def delete_repository(repo_id: str, user: Dict[str, Any] = Depends(get_current_user)):
+        repo = db.get_repository(repo_id)
+        if not repo:
+            raise HTTPException(status_code=404, detail="Repository not found.")
+        perm = db.get_repository_permission(repo_id, user["id"])
+        if perm != "owner" and int(user["access_level"]) != ACCESS_LEVEL_ADMIN:
+            raise HTTPException(status_code=403, detail="Only the repository owner or an Admin can delete this repository.")
+        scoped_rag_pool.release("repository", repo_id)
+        db.delete_repository(repo_id)
+        db.log_audit(
+            actor_id=user["id"],
+            actor_email=user["email"],
+            actor_level=int(user["access_level"]),
+            action="repository_deleted",
+            target_type="repository",
+            target_id=repo_id,
+            details={"name": repo["name"]},
+        )
+        return {"deleted": True}
+
+    @application.post("/api/repositories/{repo_id}/permissions")
+    async def grant_repository_permission(
+        repo_id: str,
+        req: RepositoryPermissionRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        _require_repository_access(repo_id, user, min_permission="owner")
+        target = db.get_user_by_email(req.email)
+        if not target or target["status"] == "deleted" or int(target["access_level"]) == ACCESS_LEVEL_ROOT:
+            raise HTTPException(status_code=404, detail="Target user not found.")
+        try:
+            perm_row = db.set_repository_permission(repo_id, target["id"], req.permission)
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+        db.log_audit(
+            actor_id=user["id"],
+            actor_email=user["email"],
+            actor_level=int(user["access_level"]),
+            action="repository_permission_updated",
+            target_type="repository",
+            target_id=repo_id,
+            details={"target_email": target["email"], "permission": req.permission},
+        )
+        return perm_row
+
+    @application.delete("/api/repositories/{repo_id}/permissions/{target_user_id}")
+    async def revoke_repository_permission(
+        repo_id: str,
+        target_user_id: str,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        _require_repository_access(repo_id, user, min_permission="owner")
+        removed = db.remove_repository_permission(repo_id, target_user_id)
+        if not removed:
+            raise HTTPException(status_code=400, detail="Cannot remove owner or permission not found.")
+        return {"removed": True}
+
+    @application.get("/api/repositories/{repo_id}/attachments")
+    async def list_repository_attachments(repo_id: str, user: Dict[str, Any] = Depends(get_current_user)):
+        _repo, perm = _require_repository_access(repo_id, user, min_permission="view")
+        rows = db.list_attachments("repository", repo_id, include_hidden=(perm in ("owner", "edit")))
+        return [_sanitize_attachment(r) for r in rows]
+
+    @application.post("/api/repositories/{repo_id}/attachments")
+    async def upload_repository_attachment(
+        repo_id: str,
+        file: UploadFile = File(...),
+        visibility: str = Form(default="visible"),
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        _require_repository_access(repo_id, user, min_permission="edit")
+        clean_vis = visibility if visibility in ("visible", "hidden") else "visible"
+        stored_path, original_name, size_bytes, is_image = await _save_upload_file(
+            file, scope_type="repository", scope_id=repo_id
+        )
+        att = db.create_attachment(
+            owner_id=user["id"],
+            scope_type="repository",
+            scope_id=repo_id,
+            original_filename=original_name,
+            stored_path=str(stored_path),
+            content_type=file.content_type,
+            size_bytes=size_bytes,
+            is_image=is_image,
+            rag_indexed=False,
+            visibility=clean_vis,
+        )
+        try:
+            report = await scoped_rag_pool.ingest_attachment("repository", repo_id, att)
+            if report:
+                att = db.get_attachment(att["id"]) or att
+        except Exception:
+            pass
+        db.log_audit(
+            actor_id=user["id"],
+            actor_email=user["email"],
+            actor_level=int(user["access_level"]),
+            action="repository_resource_uploaded",
+            target_type="attachment",
+            target_id=att["id"],
+            details={"repository_id": repo_id, "filename": original_name, "visibility": clean_vis},
+        )
+        return {"attachment": _sanitize_attachment(att)}
+
+    @application.patch("/api/repositories/{repo_id}/attachments/{attachment_id}")
+    async def update_repository_attachment_visibility(
+        repo_id: str,
+        attachment_id: str,
+        req: AttachmentVisibilityRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        _require_repository_access(repo_id, user, min_permission="edit")
+        att = db.get_attachment(attachment_id)
+        if not att or att["scope_type"] != "repository" or att["scope_id"] != repo_id:
+            raise HTTPException(status_code=404, detail="Repository resource not found.")
+        try:
+            updated = db.update_attachment_visibility(attachment_id, req.visibility)
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+        return _sanitize_attachment(updated)  # type: ignore[arg-type]
+
+    @application.delete("/api/repositories/{repo_id}/attachments/{attachment_id}")
+    async def delete_repository_attachment(
+        repo_id: str,
+        attachment_id: str,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        _require_repository_access(repo_id, user, min_permission="edit")
+        att = db.get_attachment(attachment_id)
+        if not att or att["scope_type"] != "repository" or att["scope_id"] != repo_id:
+            raise HTTPException(status_code=404, detail="Repository resource not found.")
+        rag_doc_id = att.get("rag_doc_id")
+        deleted = db.delete_attachment(attachment_id, owner_id=None)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Repository resource not found.")
+        scoped_rag_pool.remove_doc_if_unreferenced("repository", repo_id, rag_doc_id)
+        db.log_audit(
+            actor_id=user["id"],
+            actor_email=user["email"],
+            actor_level=int(user["access_level"]),
+            action="repository_resource_deleted",
+            target_type="attachment",
+            target_id=attachment_id,
+            details={"repository_id": repo_id},
+        )
+        return {"deleted": True}
+
+    # --- Persistent Chats & Per-Chat Streaming ---
+
+    @application.get("/api/chats")
+    async def list_chats(user: Dict[str, Any] = Depends(get_current_user)):
+        return db.list_chats(user["id"])
+
+    @application.post("/api/chats")
+    async def create_chat(req: ChatCreateRequest, user: Dict[str, Any] = Depends(get_current_user)):
+        if req.classroom_id:
+            _require_classroom_member(req.classroom_id, user)
+        resolved_pid = (req.provider_id or "").strip()
+        if not resolved_pid:
+            resolved_pid = (await provider_manager.resolve_default_provider_id()) or ""
+        try:
+            chat = db.create_chat(
+                owner_id=user["id"],
+                title=req.title or "New Conversation",
+                mode="classroom" if req.classroom_id else req.mode,
+                workspace_id=None if req.classroom_id else req.workspace_id,
+                classroom_id=req.classroom_id,
+                provider_id=resolved_pid,
+                model_override=req.model_override,
+            )
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+        db.log_audit(
+            actor_id=user["id"],
+            actor_email=user["email"],
+            actor_level=int(user["access_level"]),
+            action="chat_created",
+            target_type="chat",
+            target_id=chat["id"],
+            details={
+                "mode": chat["mode"],
+                "workspace_id": chat["workspace_id"],
+                "classroom_id": chat.get("classroom_id"),
+            },
+        )
+        return chat
+
+    @application.get("/api/chats/{chat_id}")
+    async def get_chat_detail(chat_id: str, user: Dict[str, Any] = Depends(get_current_user)):
+        chat = _require_owned_chat(chat_id, user)
+        messages = db.list_messages(chat_id)
+        return {**chat, "messages": messages}
+
+    @application.patch("/api/chats/{chat_id}")
+    async def update_chat(
+        chat_id: str,
+        req: ChatUpdateRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        chat = _require_owned_chat(chat_id, user)
+        if req.mode is not None and req.mode != chat["mode"]:
+            raise HTTPException(status_code=400, detail="Chat mode is immutable after creation.")
+        ws_val = None if req.clear_workspace else (req.workspace_id if req.workspace_id is not None else _UNSET)
+        override_val = None if req.clear_model_override else (req.model_override if req.model_override is not None else _UNSET)
+        try:
+            updated = db.update_chat(
+                chat_id=chat_id,
+                owner_id=user["id"],
+                title=req.title if req.title is not None else _UNSET,
+                mode=_UNSET,
+                workspace_id=ws_val,
+                provider_id=req.provider_id if req.provider_id is not None else _UNSET,
+                model_override=override_val,
+            )
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+        if not updated:
+            raise HTTPException(status_code=404, detail="Chat not found.")
+
+        if chat_id in chat_pool._pool:
+            orch = chat_pool._pool[chat_id]
+            if req.title:
+                orch.session_state.title = updated["title"]
+
+        return updated
+
+    @application.get("/api/chats/{chat_id}/repositories")
+    async def list_chat_linked_repositories(chat_id: str, user: Dict[str, Any] = Depends(get_current_user)):
+        _require_owned_chat(chat_id, user)
+        return db.list_chat_repositories(chat_id)
+
+    @application.post("/api/chats/{chat_id}/repositories")
+    async def link_repository_to_chat(
+        chat_id: str,
+        req: LinkRepositoryRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        _require_owned_chat(chat_id, user)
+        repo, _perm = _require_repository_access(req.repository_id, user, min_permission="view")
+        link = db.link_repository_to_chat(chat_id, req.repository_id, user["id"])
+        db.log_audit(
+            actor_id=user["id"],
+            actor_email=user["email"],
+            actor_level=int(user["access_level"]),
+            action="chat_repository_linked",
+            target_type="chat",
+            target_id=chat_id,
+            details={"repository_id": req.repository_id, "repo_name": repo["name"]},
+        )
+        return link
+
+    @application.delete("/api/chats/{chat_id}/repositories/{repo_id}")
+    async def unlink_repository_from_chat(
+        chat_id: str,
+        repo_id: str,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        _require_owned_chat(chat_id, user)
+        db.unlink_repository_from_chat(chat_id, repo_id)
+        return {"unlinked": True}
+
+    @application.delete("/api/chats/{chat_id}")
+    async def delete_chat(chat_id: str, user: Dict[str, Any] = Depends(get_current_user)):
+        _require_owned_chat(chat_id, user)
+        chat_pool.release(chat_id)
+        deleted = db.delete_chat(chat_id=chat_id, owner_id=user["id"])
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Chat not found.")
+        db.log_audit(
+            actor_id=user["id"],
+            actor_email=user["email"],
+            actor_level=int(user["access_level"]),
+            action="chat_deleted",
+            target_type="chat",
+            target_id=chat_id,
+        )
+        return {"deleted": True}
+
+    @application.get("/api/chats/{chat_id}/attachments")
+    async def list_chat_attachments(chat_id: str, user: Dict[str, Any] = Depends(get_current_user)):
+        _require_owned_chat(chat_id, user)
+        rows = db.list_attachments(scope_type="chat", scope_id=chat_id)
+        return [_sanitize_attachment(r) for r in rows]
+
+    @application.post("/api/chats/{chat_id}/attachments")
+    async def upload_chat_attachment(
+        chat_id: str,
+        file: UploadFile = File(...),
+        ingest_now: bool = Form(default=False),
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        chat = _require_owned_chat(chat_id, user)
+        stored_path, original_name, size_bytes, is_image = await _save_upload_file(
+            file, scope_type="chat", scope_id=chat_id
+        )
+        att = db.create_attachment(
+            owner_id=user["id"],
+            scope_type="chat",
+            scope_id=chat_id,
+            original_filename=original_name,
+            stored_path=str(stored_path),
+            content_type=file.content_type,
+            size_bytes=size_bytes,
+            is_image=is_image,
+            rag_indexed=False,
+        )
+        db.log_audit(
+            actor_id=user["id"],
+            actor_email=user["email"],
+            actor_level=int(user["access_level"]),
+            action="chat_file_uploaded",
+            target_type="attachment",
+            target_id=att["id"],
+            details={
+                "chat_id": chat_id,
+                "filename": original_name,
+                "size_bytes": size_bytes,
+                "ingest_now": ingest_now,
+            },
+        )
+
+        ingestion_result: Optional[Dict[str, Any]] = None
+        if ingest_now:
+            orch = chat_pool.get(chat)
+            try:
+                report, message = await orch.ingest_file_standalone(str(stored_path))
+            except Exception as ex:
+                raise HTTPException(status_code=500, detail=f"Uploaded file, but RAG ingestion failed: {ex}")
+            if report:
+                att = db.mark_attachment_indexed(att["id"]) or att
+                ingestion_result = {
+                    "indexed": True,
+                    "message": message,
+                    "doc_id": report.doc_id,
+                    "file_name": original_name,
+                    "total_tokens": report.total_tokens,
+                    "chunk_count": report.chunk_count,
+                    "embedding_model": report.embedding_model,
+                }
+            else:
+                ingestion_result = {"indexed": False, "message": message}
+
+        return {"attachment": _sanitize_attachment(att), "ingestion": ingestion_result}
+
+    @application.delete("/api/chats/{chat_id}/attachments/{attachment_id}")
+    async def delete_chat_attachment(
+        chat_id: str,
+        attachment_id: str,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        _require_owned_chat(chat_id, user)
+        _resolve_attachment_for_scope(attachment_id, scope_type="chat", scope_id=chat_id, user=user)
+        deleted = db.delete_attachment(attachment_id, owner_id=user["id"])
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Attachment not found.")
+        db.log_audit(
+            actor_id=user["id"],
+            actor_email=user["email"],
+            actor_level=int(user["access_level"]),
+            action="chat_file_deleted",
+            target_type="attachment",
+            target_id=attachment_id,
+            details={"chat_id": chat_id},
+        )
+        return {"deleted": True}
+
+    @application.post("/api/chats/{chat_id}/stream")
+    async def stream_chat_turn(
+        chat_id: str,
+        req: ChatStreamRequest,
+        request: Request,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        chat = _require_owned_chat(chat_id, user)
+        orch = chat_pool.get(chat)
+
+        effective_file_path: Optional[str] = None
+        attached_label: Optional[str] = None
+        if req.attachment_id:
+            att = _resolve_attachment_for_scope(
+                req.attachment_id, scope_type="chat", scope_id=chat_id, user=user
+            )
+            effective_file_path = att["stored_path"]
+            attached_label = att["original_filename"]
+        elif req.attached_file_path:
+            if int(user["access_level"]) != ACCESS_LEVEL_ADMIN:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Direct server file paths are restricted to admins. Please upload the file instead.",
+                )
+            effective_file_path = req.attached_file_path
+            attached_label = Path(req.attached_file_path).name
+
+        # Persist provider/override changes if provided on this turn (chat mode stays immutable)
+        ws_updates: Dict[str, Any] = {}
+        if req.provider_id and req.provider_id != chat.get("provider_id"):
+            ws_updates["provider_id"] = req.provider_id
+        if req.model_override is not None:
+            ws_updates["model_override"] = (
+                None if req.model_override.lower() in ("auto", "smart", "reset", "") else req.model_override
+            )
+        if ws_updates:
+            chat = db.update_chat(chat_id=chat_id, owner_id=user["id"], **ws_updates) or chat
+
+        await _ensure_chat_configured(
+            orch,
+            chat,
+            provider_id=req.provider_id,
+            model_override=req.model_override,
+            system_prompt=req.system_prompt,
+            learning_mode=chat["mode"],
+        )
+        extra_rag_contexts = await _collect_shared_rag_for_chat(
+            chat=chat,
+            user=user,
+            query=req.prompt,
+        )
+
+        prev_turn_count = orch.session_state.turn_count
+
+        async def event_generator():
+            from server.providers.base import StreamChunk
+
+            assistant_chunks: List[str] = []
+            thought_chunks: List[str] = []
+            final_meta: Optional[Dict[str, Any]] = None
+            had_error = False
+            cancelled = False
+
+            if await request.is_disconnected():
+                return
+
+            turn_extra_contexts = list(extra_rag_contexts)
+            turn_extra_metadata: Dict[str, Any] = {}
+
+            if req.enable_web_search:
+                search_query = (req.prompt or "").strip()[:300]
+                if search_query:
+                    yield SSEFormatter.format_chunk(
+                        StreamChunk(
+                            event_type="status",
+                            content=f"MCP Web Search: Searching for '{search_query}'...",
+                        )
+                    )
+                    web_res = await mcp_manager.call_tool(
+                        "web_search",
+                        "web_search",
+                        {"query": search_query, "max_results": 5},
+                    )
+                    data_payload = web_res.get("data") if isinstance(web_res.get("data"), dict) else {}
+                    results = data_payload.get("results") or []
+                    err_msg = None if web_res.get("ok") else (data_payload.get("error") or web_res.get("text") or "Web search failed")
+                    if results:
+                        lines: List[str] = []
+                        for idx, item in enumerate(results, start=1):
+                            title = item.get("title") or item.get("url") or "Untitled"
+                            item_url = item.get("url") or ""
+                            snippet = item.get("snippet") or ""
+                            lines.append(f"[{idx}] {title}\nURL: {item_url}\nSnippet: {snippet}")
+                        turn_extra_contexts.append(
+                            AnnotatedContextObject(
+                                type="web_context",
+                                source=search_query,
+                                method="MCP_WEB_SEARCH",
+                                confidence=0.85,
+                                content="\n\n".join(lines),
+                                metadata={"query": search_query, "sources": results},
+                            )
+                        )
+                        yield SSEFormatter.format_chunk(
+                            StreamChunk(
+                                event_type="status",
+                                content=f"MCP Web Search: Retrieved {len(results)} web source(s).",
+                            )
+                        )
+                    else:
+                        note = f" ({err_msg})" if err_msg else ""
+                        yield SSEFormatter.format_chunk(
+                            StreamChunk(
+                                event_type="status",
+                                content=f"MCP Web Search: No web results returned{note}; continuing without web context.",
+                            )
+                        )
+                    turn_extra_metadata["mcp"] = {
+                        "web_search": {
+                            "enabled": True,
+                            "query": search_query,
+                            "sources": results,
+                            "error": err_msg,
+                        }
+                    }
+
+            async for chunk in orch.process_turn_stream(
+                user_input=req.prompt,
+                attached_file_path=effective_file_path,
+                confirm_low_density_ocr=req.confirm_low_density_ocr,
+                extra_rag_contexts=turn_extra_contexts,
+                extra_metadata=turn_extra_metadata or None,
+            ):
+                if await request.is_disconnected():
+                    cancelled = True
+                    break
+                if chunk.event_type == "content_delta":
+                    assistant_chunks.append(chunk.content)
+                elif chunk.event_type == "thought_delta":
+                    thought_chunks.append(chunk.content)
+                elif chunk.event_type == "metadata":
+                    final_meta = dict(chunk.metadata or {})
+                elif chunk.event_type == "error":
+                    had_error = True
+                yield SSEFormatter.format_chunk(chunk)
+
+            # Persist turn only if inference actually completed cleanly (not disconnected/cancelled/errored)
+            if final_meta is not None and not had_error and not cancelled:
+                turn_idx = orch.session_state.turn_count or (prev_turn_count + 1)
+                user_msg_meta: Dict[str, Any] = {}
+                if req.attachment_id:
+                    user_msg_meta["attachment_id"] = req.attachment_id
+                if attached_label:
+                    user_msg_meta["attached_filename"] = attached_label
+                db.add_message(
+                    chat_id=chat_id,
+                    turn_index=turn_idx,
+                    role="user",
+                    content=req.prompt,
+                    metadata=user_msg_meta,
+                )
+                assistant_meta = dict(final_meta)
+                if thought_chunks:
+                    assistant_meta["thought"] = "".join(thought_chunks)
+                db.add_message(
+                    chat_id=chat_id,
+                    turn_index=turn_idx,
+                    role="assistant",
+                    content="".join(assistant_chunks),
+                    metadata=assistant_meta,
+                )
+                new_title = final_meta.get("session_title")
+                if new_title and prev_turn_count == 0:
+                    db.update_chat(chat_id=chat_id, owner_id=user["id"], title=new_title)
+                db.log_audit(
+                    actor_id=user["id"],
+                    actor_email=user["email"],
+                    actor_level=int(user["access_level"]),
+                    action="chat_turn",
+                    target_type="chat",
+                    target_id=chat_id,
+                    details={
+                        "turn_index": turn_idx,
+                        "mode": orch.session_state.learning_mode,
+                        "model": (final_meta.get("routing") or {}).get("model"),
+                        "web_search_used": bool(req.enable_web_search),
+                    },
+                )
+
+        return EventSourceResponse(event_generator())
+
+    @application.get("/api/chats/{chat_id}/rag/status")
+    async def get_chat_rag_status(chat_id: str, user: Dict[str, Any] = Depends(get_current_user)):
+        chat = _require_owned_chat(chat_id, user)
+        orch = chat_pool.get(chat)
+        shared_cr_docs, shared_repo_docs = await _count_shared_rag_docs_for_chat(chat, user)
+        await orch.rag_engine.embedder.discover_backend()
+        diag = orch.rag_engine.get_diagnostics()
+        cm = orch.context_manager
+        local_docs = diag.get("active_document_count", 0)
+        total_docs = local_docs + shared_cr_docs + shared_repo_docs
+        return {
+            **diag,
+            "local_document_count": local_docs,
+            "shared_classroom_docs": shared_cr_docs,
+            "shared_repository_docs": shared_repo_docs,
+            "active_document_count": total_docs,
+            "indexed_documents": total_docs,
+            "episodic_turns": diag.get("episodic_turn_count", 0),
+            "learning_mode": orch.session_state.learning_mode,
+            "working_memory_messages": len(cm.messages),
+            "working_memory_tokens": cm.get_total_tokens(),
+            "max_context_tokens": cm.max_context_tokens,
+            "has_compacted_summary": bool(cm.compacted_summary),
+        }
+
+    @application.post("/api/chats/{chat_id}/rag/ingest")
+    async def ingest_chat_document(
+        chat_id: str,
+        req: RagIngestRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        chat = _require_owned_chat(chat_id, user)
+        orch = chat_pool.get(chat)
+
+        target_path: Optional[str] = None
+        if req.attachment_id:
+            att = _resolve_attachment_for_scope(
+                req.attachment_id, scope_type="chat", scope_id=chat_id, user=user
+            )
+            target_path = att["stored_path"]
+        elif req.file_path:
+            if int(user["access_level"]) != ACCESS_LEVEL_ADMIN:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Direct server file paths are restricted to admins. Please upload the file instead.",
+                )
+            target_path = req.file_path
+        else:
+            raise HTTPException(status_code=400, detail="Provide attachment_id or file_path.")
+
+        try:
+            report, message = await orch.ingest_file_standalone(target_path)
+        except PathValidationError as pe:
+            raise HTTPException(status_code=400, detail=str(pe))
+        except Exception as ex:
+            raise HTTPException(status_code=500, detail=f"Failed to ingest document: {ex}")
+
+        if not report:
+            return {"indexed": False, "message": message}
+        if req.attachment_id:
+            db.mark_attachment_indexed(req.attachment_id)
+        return {
+            "indexed": True,
+            "message": message,
+            "doc_id": report.doc_id,
+            "file_name": report.file_name,
+            "total_tokens": report.total_tokens,
+            "chunk_count": report.chunk_count,
+            "embedding_model": report.embedding_model,
+            "is_small_doc": report.is_small_doc,
+            "cached": report.cached,
+        }
+
+    @application.post("/api/chats/{chat_id}/compact")
+    async def compact_chat(chat_id: str, user: Dict[str, Any] = Depends(get_current_user)):
+        chat = _require_owned_chat(chat_id, user)
+        orch = chat_pool.get(chat)
+        provider = await _ensure_chat_configured(orch, chat)
+        ta = orch.tier_assignment
+        target_model = orch.session_state.override_model or (ta.basic_model if ta else None)
+        if not target_model:
+            raise HTTPException(status_code=400, detail="No active model available for compaction.")
+        result = await orch.context_manager.force_compact(provider, target_model)
+        return {
+            "compacted": result.compacted,
+            "original_tokens": result.original_tokens,
+            "new_tokens": result.new_tokens,
+            "messages_condensed": result.messages_condensed,
+            "summary": result.summary,
+        }
+
+    @application.get("/api/chats/{chat_id}/images")
+    async def get_chat_images(chat_id: str, user: Dict[str, Any] = Depends(get_current_user)):
+        chat = _require_owned_chat(chat_id, user)
+        orch = chat_pool.get(chat)
+        return [
+            {
+                "image_id": art.image_id,
+                "file_name": art.file_name,
+                "file_path": str(art.file_path),
+                "text_density": art.text_density,
+                "original_method": art.original_method,
+                "status": art.current_status,
+                "promoted_to_vision": art.promoted_to_vision,
+                "low_density_ocr_confirmed": art.low_density_ocr_confirmed,
+                "has_readable_ocr": art.has_readable_ocr,
+                "ocr_engine_name": art.ocr_engine_name,
+                "turn_index": art.turn_index,
+            }
+            for art in orch.image_registry.get_all()
+        ]
+
+    @application.post("/api/chats/{chat_id}/images/promote")
+    async def promote_chat_image(
+        chat_id: str,
+        req: PromoteImageRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        chat = _require_owned_chat(chat_id, user)
+        orch = chat_pool.get(chat)
+        if req.identifier.strip().lower() == "all":
+            promoted_ids = []
+            for art in orch.image_registry.get_ocr_only_images():
+                orch.image_registry.promote_to_vision(art.image_id)
+                promoted_ids.append(art.image_id)
+            return {"promoted": True, "promoted_ids": promoted_ids}
+
+        art = orch.image_registry.promote_to_vision(req.identifier)
+        if not art:
+            raise HTTPException(status_code=404, detail=f"Image '{req.identifier}' not found.")
+        return {
+            "promoted": True,
+            "image_id": art.image_id,
+            "file_name": art.file_name,
+            "status": art.current_status,
+        }
+
+    # --- Provider & Model Discovery (Authenticated) ---
+
+    @application.get("/api/providers")
+    async def get_providers(_user: Dict[str, Any] = Depends(get_current_user)):
+        reports = await provider_manager.scan_and_test_all()
+        resolved_default = await provider_manager.resolve_default_provider_id()
+        explicit_default = env_manager.get_default_provider()
+        return [
+            {
+                "provider_id": r.provider_id,
+                "name": r.name,
+                "is_local": r.is_local,
+                "configured": r.configured,
+                "connected": r.connected,
+                "status_message": r.status_message,
+                "empty_or_placeholder": r.empty_or_placeholder,
+                "models_count": r.models_count,
+                "is_default": r.provider_id == resolved_default,
+                "configured_default": r.provider_id == explicit_default,
+            }
+            for r in reports
+        ]
+
+    @application.get("/api/models")
+    async def get_models(
+        provider_id: str = Query(""),
+        _user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        target_pid = (provider_id or "").strip() or (await provider_manager.resolve_default_provider_id()) or ""
+        if not target_pid:
+            return {
+                "provider_id": "",
+                "configured": False,
+                "connected": False,
+                "error": "No LLM provider is configured on this server.",
+                "models": [],
+                "smart_routing": None,
+                "routing_reasoning": {},
+            }
+        provider = provider_manager.get_provider(target_pid)
+        if not provider:
+            raise HTTPException(status_code=404, detail=f"Provider '{target_pid}' not found.")
+
+        is_mock = getattr(provider, "provider_id", None) == "mock"
+        if not is_mock:
+            p_status = env_manager.get_provider_status(target_pid)
+            if not p_status.configured:
+                return {
+                    "provider_id": target_pid,
+                    "configured": False,
+                    "connected": False,
+                    "error": p_status.error_message or f"Provider '{target_pid}' is not configured.",
+                    "models": [],
+                    "smart_routing": None,
+                    "routing_reasoning": {},
+                }
+
+        ok, conn_msg = await provider.test_connection()
+        if not ok:
+            return {
+                "provider_id": target_pid,
+                "configured": True,
+                "connected": False,
+                "error": conn_msg,
+                "models": [],
+                "smart_routing": None,
+                "routing_reasoning": {},
+            }
+
+        models = await provider.list_models()
+        eligible = [m for m in models if SmartModelAssigner.is_eligible_model(m)]
+        if not eligible:
+            return {
+                "provider_id": target_pid,
+                "configured": True,
+                "connected": True,
+                "error": "No runnable chat models found on this provider.",
+                "models": [],
+                "smart_routing": None,
+                "routing_reasoning": {},
+            }
+
+        specs = SystemScanner.scan()
+        tier_assignment = SmartModelAssigner.assign_tiers(models, target_pid, specs)
+        return {
+            "provider_id": target_pid,
+            "configured": True,
+            "connected": True,
+            "error": None,
+            "models": [
+                {
+                    "id": m.id,
+                    "name": m.name,
+                    "parameter_size": m.parameter_size,
+                    "size_bytes": m.size_bytes,
+                    "size_gb": round(m.size_gb, 2) if m.size_gb is not None else None,
+                    "context_length": m.context_length,
+                    "quantization": m.quantization,
+                    "cost_input": m.cost_per_1m_input,
+                    "cost_output": m.cost_per_1m_output,
+                    "is_local": m.is_local,
+                    "capabilities": {
+                        "completion": m.capabilities.completion,
+                        "vision": m.capabilities.vision,
+                        "thinking": m.capabilities.thinking,
+                        "tools": m.capabilities.tools,
+                    },
+                }
+                for m in models
+            ],
+            "smart_routing": tier_assignment.to_dict(),
+            "routing_reasoning": tier_assignment.reasoning,
+        }
+
+    @application.get("/api/specs")
+    async def get_hardware_specs(_user: Dict[str, Any] = Depends(get_current_user)):
+        specs = SystemScanner.scan()
+        return {
+            "cpu_model": specs.cpu_model,
+            "cpu_cores_physical": specs.cpu_cores_physical,
+            "cpu_cores_logical": specs.cpu_cores_logical,
+            "ram_total_gb": specs.ram_total_gb,
+            "ram_available_gb": specs.ram_available_gb,
+            "gpu_name": specs.gpu_name,
+            "vram_total_gb": specs.vram_total_gb,
+            "cuda_available": specs.cuda_available,
+            "recommended_max_param_size": specs.recommended_max_param_size,
+            "summary": specs.summary,
+        }
+
+    # --- Admin Endpoints (Level 1 only; strictly cannot modify Level 0 or Level 1) ---
+
+    @application.get("/api/admin/users")
+    async def admin_list_users(
+        status_filter: Optional[str] = Query(default=None, alias="status"),
+        _admin: Dict[str, Any] = Depends(require_admin),
+    ):
+        org = db.get_org_settings()
+        users = db.list_users(status=status_filter, include_root=False)
+        return [sanitize_user(u, org["role_labels"]) for u in users]
+
+    @application.post("/api/admin/users")
+    async def admin_create_user(
+        req: AdminCreateUserRequest,
+        admin: Dict[str, Any] = Depends(require_admin),
+    ):
+        if int(req.access_level) not in (ACCESS_LEVEL_LEAD, ACCESS_LEVEL_MEMBER):
+            raise HTTPException(
+                status_code=403,
+                detail="Admins can only create Level 2 (Lead/Teacher) or Level 3 (Member/Student) accounts.",
+            )
+        org = db.get_org_settings()
+        try:
+            pw_hash = hash_password(req.password)
+            created = db.create_user(
+                email=req.email,
+                display_name=req.display_name,
+                password_hash=pw_hash,
+                access_level=int(req.access_level),
+            )
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+
+        db.log_audit(
+            actor_id=admin["id"],
+            actor_email=admin["email"],
+            actor_level=int(admin["access_level"]),
+            action="admin_create_user",
+            target_type="user",
+            target_id=created["id"],
+            details={"email": created["email"], "access_level": int(req.access_level)},
+        )
+        return sanitize_user(created, org["role_labels"])
+
+    @application.patch("/api/admin/users/{user_id}")
+    async def admin_update_user(
+        user_id: str,
+        req: AdminUpdateUserRequest,
+        admin: Dict[str, Any] = Depends(require_admin),
+    ):
+        target = db.get_user_by_id(user_id)
+        if not target:
+            raise HTTPException(status_code=404, detail="User not found.")
+        assert_can_manage_target(int(admin["access_level"]), int(target["access_level"]))
+
+        if req.access_level is not None and int(req.access_level) not in (ACCESS_LEVEL_LEAD, ACCESS_LEVEL_MEMBER):
+            raise HTTPException(
+                status_code=403,
+                detail="Admins can only assign Level 2 or Level 3.",
+            )
+
+        level_changed = req.access_level is not None and int(req.access_level) != int(target["access_level"])
+        updated = db.update_user(
+            user_id=user_id,
+            display_name=req.display_name,
+            access_level=req.access_level,
+            bump_token=level_changed,
+        )
+        org = db.get_org_settings()
+        db.log_audit(
+            actor_id=admin["id"],
+            actor_email=admin["email"],
+            actor_level=int(admin["access_level"]),
+            action="admin_update_user",
+            target_type="user",
+            target_id=user_id,
+            details={"display_name": req.display_name, "access_level": req.access_level},
+        )
+        return sanitize_user(updated, org["role_labels"])
+
+    @application.post("/api/admin/users/{user_id}/suspend")
+    async def admin_suspend_user(
+        user_id: str,
+        req: SuspendUserRequest,
+        admin: Dict[str, Any] = Depends(require_admin),
+    ):
+        target = db.get_user_by_id(user_id)
+        if not target:
+            raise HTTPException(status_code=404, detail="User not found.")
+        assert_can_manage_target(int(admin["access_level"]), int(target["access_level"]))
+        if target["status"] == "deleted":
+            raise HTTPException(status_code=400, detail="Cannot suspend a deleted account.")
+
+        reason = (req.reason or "").strip() or "Suspended by an administrator."
+        updated = db.suspend_user(user_id=user_id, reason=reason, actor_id=admin["id"])
+        org = db.get_org_settings()
+        notif = Notifier(db).notify_suspension(updated, reason=reason, org_name=org["org_name"])
+        db.log_audit(
+            actor_id=admin["id"],
+            actor_email=admin["email"],
+            actor_level=int(admin["access_level"]),
+            action="user_suspended",
+            target_type="user",
+            target_id=user_id,
+            details={"email": target["email"], "reason": reason, "email_sent": bool(notif.get("email_sent"))},
+        )
+        return {
+            "user": sanitize_user(updated, org["role_labels"]),
+            "notification": notif,
+        }
+
+    @application.post("/api/admin/users/{user_id}/unsuspend")
+    async def admin_unsuspend_user(
+        user_id: str,
+        admin: Dict[str, Any] = Depends(require_admin),
+    ):
+        target = db.get_user_by_id(user_id)
+        if not target:
+            raise HTTPException(status_code=404, detail="User not found.")
+        assert_can_manage_target(int(admin["access_level"]), int(target["access_level"]))
+
+        updated = db.unsuspend_user(user_id)
+        org = db.get_org_settings()
+        notif = Notifier(db).notify_unsuspension(updated, org_name=org["org_name"])
+        db.log_audit(
+            actor_id=admin["id"],
+            actor_email=admin["email"],
+            actor_level=int(admin["access_level"]),
+            action="user_unsuspended",
+            target_type="user",
+            target_id=user_id,
+            details={"email": target["email"], "email_sent": bool(notif.get("email_sent"))},
+        )
+        return {"user": sanitize_user(updated, org["role_labels"]), "notification": notif}
+
+    @application.delete("/api/admin/users/{user_id}")
+    async def admin_delete_user(
+        user_id: str,
+        purge_data: bool = Query(default=False),
+        admin: Dict[str, Any] = Depends(require_admin),
+    ):
+        target = db.get_user_by_id(user_id)
+        if not target:
+            raise HTTPException(status_code=404, detail="User not found.")
+        assert_can_manage_target(int(admin["access_level"]), int(target["access_level"]))
+
+        if purge_data:
+            for c in db.list_chats(user_id):
+                chat_pool.release(c["id"])
+            for r in db.list_user_repositories(user_id):
+                if r["owner_id"] == user_id and not r.get("is_org_repo"):
+                    scoped_rag_pool.release("repository", r["id"])
+
+        deleted_user = db.delete_user(user_id=user_id, purge_data=purge_data)
+        org = db.get_org_settings()
+        db.log_audit(
+            actor_id=admin["id"],
+            actor_email=admin["email"],
+            actor_level=int(admin["access_level"]),
+            action="user_deleted",
+            target_type="user",
+            target_id=user_id,
+            details={"email": target["email"], "purge_data": purge_data},
+        )
+        if purge_data:
+            db.log_audit(
+                actor_id=admin["id"],
+                actor_email=admin["email"],
+                actor_level=int(admin["access_level"]),
+                action="user_data_purged",
+                target_type="user",
+                target_id=user_id,
+                details={"email": target["email"]},
+            )
+        return {"user": sanitize_user(deleted_user, org["role_labels"]), "data_purged": purge_data}
+
+    @application.get("/api/admin/invites")
+    async def admin_list_invites(_admin: Dict[str, Any] = Depends(require_admin)):
+        return db.list_invites()
+
+    @application.post("/api/admin/invites")
+    async def admin_create_invite(
+        req: CreateInviteRequest,
+        request: Request,
+        admin: Dict[str, Any] = Depends(require_admin),
+    ):
+        if int(req.target_access_level) not in (ACCESS_LEVEL_LEAD, ACCESS_LEVEL_MEMBER):
+            raise HTTPException(
+                status_code=403,
+                detail="Admins can only send invites for Level 2 (Lead/Teacher) or Level 3 (Member/Student).",
+            )
+        clean_email = req.email.strip().lower()
+        if "@" not in clean_email or "." not in clean_email.split("@")[-1]:
+            raise HTTPException(status_code=400, detail="Please enter a valid email address.")
+
+        org = db.get_org_settings()
+        role_label = org["role_labels"].get(str(req.target_access_level), f"Level {req.target_access_level}")
+        inv = db.create_invite(
+            email=clean_email,
+            target_access_level=int(req.target_access_level),
+            invited_by=admin["id"],
+        )
+        base_url = str(request.base_url).rstrip("/")
+        invite_url = f"{base_url}/login?invite={inv['token']}"
+
+        notif = Notifier(db).notify_invite(
+            email=inv["email"],
+            invite_url=invite_url,
+            role_label=role_label,
+            org_name=org["org_name"],
+        )
+        db.log_audit(
+            actor_id=admin["id"],
+            actor_email=admin["email"],
+            actor_level=int(admin["access_level"]),
+            action="admin_invite_sent",
+            target_type="invite",
+            target_id=inv["id"],
+            details={
+                "email": inv["email"],
+                "target_access_level": int(req.target_access_level),
+                "email_sent": bool(notif.get("email_sent")),
+            },
+        )
+        return {"invite": inv, "invite_url": invite_url, "notification": notif}
+
+    @application.delete("/api/admin/invites/{invite_id}")
+    async def admin_revoke_invite(
+        invite_id: str,
+        admin: Dict[str, Any] = Depends(require_admin),
+    ):
+        inv = db.revoke_invite(invite_id)
+        if not inv:
+            raise HTTPException(status_code=404, detail="Invite not found.")
+        db.log_audit(
+            actor_id=admin["id"],
+            actor_email=admin["email"],
+            actor_level=int(admin["access_level"]),
+            action="admin_invite_revoked",
+            target_type="invite",
+            target_id=invite_id,
+        )
+        return inv
+
+    @application.get("/api/admin/cleanup/deleted-users")
+    async def admin_list_deleted_users_with_data(_admin: Dict[str, Any] = Depends(require_admin)):
+        org = db.get_org_settings()
+        rows = db.list_deleted_users_with_data()
+        return [sanitize_user(r, org["role_labels"]) for r in rows]
+
+    @application.post("/api/admin/cleanup/purge")
+    async def admin_purge_deleted_users(
+        req: PurgeUsersRequest,
+        admin: Dict[str, Any] = Depends(require_admin),
+    ):
+        results = []
+        for uid in req.user_ids:
+            target = db.get_user_by_id(uid)
+            if not target or target["status"] != "deleted":
+                continue
+            assert_can_manage_target(int(admin["access_level"]), int(target["access_level"]))
+            for c in db.list_chats(uid):
+                chat_pool.release(c["id"])
+            for r in db.list_user_repositories(uid):
+                if r["owner_id"] == uid and not r.get("is_org_repo"):
+                    scoped_rag_pool.release("repository", r["id"])
+            res = db.purge_user_data(uid)
+            db.log_audit(
+                actor_id=admin["id"],
+                actor_email=admin["email"],
+                actor_level=int(admin["access_level"]),
+                action="user_data_purged",
+                target_type="user",
+                target_id=uid,
+                details={"email": target["email"], **res},
+            )
+            results.append(res)
+        return {"purged": results}
+
+    @application.get("/api/admin/org-settings")
+    async def admin_get_org_settings(_admin: Dict[str, Any] = Depends(require_admin)):
+        return db.get_org_settings()
+
+    @application.post("/api/admin/config/api-key")
+    async def admin_update_api_key(
+        req: ApiKeyUpdateRequest,
+        admin: Dict[str, Any] = Depends(require_admin),
+    ):
+        success, msg = env_manager.update_key(req.provider_id, req.key_or_url)
+        provider_manager.invalidate_provider(req.provider_id)
+        db.log_audit(
+            actor_id=admin["id"],
+            actor_email=admin["email"],
+            actor_level=int(admin["access_level"]),
+            action="provider_config_updated",
+            target_type="provider",
+            target_id=req.provider_id,
+            details={"success": success},
+        )
+        return {"success": success, "message": msg}
+
+    @application.delete("/api/admin/config/api-key/{provider_id}")
+    async def admin_disable_provider(
+        provider_id: str,
+        admin: Dict[str, Any] = Depends(require_admin),
+    ):
+        success, msg = env_manager.remove_key(provider_id)
+        provider_manager.invalidate_provider(provider_id)
+        if env_manager.get_default_provider() == provider_id.strip().lower():
+            env_manager.set_default_provider(None)
+        db.log_audit(
+            actor_id=admin["id"],
+            actor_email=admin["email"],
+            actor_level=int(admin["access_level"]),
+            action="provider_disabled",
+            target_type="provider",
+            target_id=provider_id,
+            details={"success": success},
+        )
+        return {"success": success, "message": msg}
+
+    @application.post("/api/admin/config/default-provider")
+    async def admin_set_default_provider(
+        req: DefaultProviderRequest,
+        admin: Dict[str, Any] = Depends(require_admin),
+    ):
+        success, msg = env_manager.set_default_provider(req.provider_id)
+        if not success:
+            raise HTTPException(status_code=400, detail=msg)
+        current_default = env_manager.get_default_provider()
+        db.log_audit(
+            actor_id=admin["id"],
+            actor_email=admin["email"],
+            actor_level=int(admin["access_level"]),
+            action="default_provider_updated",
+            target_type="provider",
+            target_id=current_default or "auto",
+            details={"default_provider": current_default},
+        )
+        return {"success": success, "default_provider": current_default, "message": msg}
+
+    @application.post("/api/admin/ping-model")
+    async def admin_ping_model(
+        req: PingModelRequest,
+        admin: Dict[str, Any] = Depends(require_admin),
+    ):
+        provider = provider_manager.get_provider(req.provider_id)
+        if not provider:
+            raise HTTPException(status_code=404, detail=f"Provider '{req.provider_id}' not found.")
+
+        p_status = env_manager.get_provider_status(req.provider_id)
+        if not p_status.configured:
+            msg = p_status.error_message or f"Provider '{req.provider_id}' is not configured on this server."
+            db.log_audit(
+                actor_id=admin["id"],
+                actor_email=admin["email"],
+                actor_level=int(admin["access_level"]),
+                action="model_pinged",
+                target_type="provider",
+                target_id=f"{req.provider_id}:{req.model_id or 'connectivity'}",
+                details={"ok": False, "latency_ms": 0.0, "message": msg},
+            )
+            return {
+                "provider_id": req.provider_id,
+                "model_id": req.model_id,
+                "ok": False,
+                "latency_ms": 0.0,
+                "message": msg,
+            }
+
+        t0 = time.perf_counter()
+        ok, msg = await provider.test_connection()
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+
+        if ok and req.model_id:
+            t1 = time.perf_counter()
+            ok, msg = await provider.warmup_model(req.model_id, timeout_seconds=30)
+            latency_ms = round((time.perf_counter() - t1) * 1000.0, 1)
+
+        db.log_audit(
+            actor_id=admin["id"],
+            actor_email=admin["email"],
+            actor_level=int(admin["access_level"]),
+            action="model_pinged",
+            target_type="provider",
+            target_id=f"{req.provider_id}:{req.model_id or 'connectivity'}",
+            details={"ok": ok, "latency_ms": latency_ms, "message": msg},
+        )
+        return {
+            "provider_id": req.provider_id,
+            "model_id": req.model_id,
+            "ok": ok,
+            "latency_ms": latency_ms,
+            "message": msg,
+        }
+
+    @application.get("/api/admin/audit-logs")
+    async def admin_get_audit_logs(
+        limit: int = Query(default=100, ge=1, le=500),
+        action: Optional[str] = Query(default=None),
+        source: Optional[str] = Query(default=None),
+        _admin: Dict[str, Any] = Depends(require_admin),
+    ):
+        return db.list_audit_logs(limit=limit, action=action, source=source)
+
+    # --- MCP Integration Endpoints (Web Search active) ---
+
+    @application.get("/api/mcp/servers")
+    async def list_mcp_servers(_user: Dict[str, Any] = Depends(get_current_user)):
+        return mcp_manager.list_servers()
+
+    @application.post("/api/mcp/servers/{server_id}/tools/{tool_name}")
+    async def call_mcp_server_tool(
+        server_id: str,
+        tool_name: str,
+        req: MCPToolCallRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        if not mcp_manager.has_server(server_id):
+            raise HTTPException(status_code=404, detail=f"MCP server '{server_id}' not found.")
+        res = await mcp_manager.call_tool(server_id, tool_name, req.arguments)
+        db.log_audit(
+            actor_id=user["id"],
+            actor_email=user["email"],
+            actor_level=int(user["access_level"]),
+            action="mcp_tool_called",
+            target_type="mcp_server",
+            target_id=f"{server_id}:{tool_name}",
+            details={"ok": bool(res.get("ok")), "tool_name": tool_name},
+        )
+        return res
+
+    @application.post("/api/admin/mcp/{server_id}/ping")
+    async def admin_ping_mcp_server(
+        server_id: str,
+        admin: Dict[str, Any] = Depends(require_admin),
+    ):
+        if not mcp_manager.has_server(server_id):
+            raise HTTPException(status_code=404, detail=f"MCP server '{server_id}' not found.")
+        res = await mcp_manager.ping_server(server_id)
+        db.log_audit(
+            actor_id=admin["id"],
+            actor_email=admin["email"],
+            actor_level=int(admin["access_level"]),
+            action="admin_mcp_ping",
+            target_type="mcp_server",
+            target_id=server_id,
+            details={"ok": bool(res.get("ok")), "latency_ms": res.get("latency_ms"), "message": res.get("message")},
+        )
+        return res
+
+    return application
+
+
+app = create_app()

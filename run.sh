@@ -5,16 +5,17 @@ cd "$SCRIPT_DIR"
 
 export PYTHONPATH="$PWD:$PYTHONPATH"
 
-echo "[INFO] Launching AODLF Backend from: $PWD"
-python main.py
+echo "[INFO] Launching AODLF Server from: $PWD"
+echo "[INFO] Open http://127.0.0.1:8000 in your browser once started."
+python main.py "$@"
 EXIT_CODE=$?
 
 if [ $EXIT_CODE -ne 0 ]; then
     echo ""
-    echo "[ERROR] App crashed or failed to start!"
+    echo "[ERROR] Server crashed or failed to start!"
 else
     echo ""
-    echo "[SUCCESS] App exited normally."
+    echo "[SUCCESS] Server exited normally."
 fi
 
 read -p "Press Enter to continue..."

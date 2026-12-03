@@ -1,0 +1,267 @@
+import { apiFetch, getToken, setToken } from "./api.js";
+
+export function esc(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+export function formatBytes(bytes) {
+  const n = Number(bytes || 0);
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function renderMarkdownSafe(text) {
+  const raw = String(text ?? "");
+  if (!raw.trim()) return "";
+
+  const codeBlocks = [];
+  const withPlaceholders = raw.replace(/```([a-zA-Z0-9_+-]*)\r?\n([\s\S]*?)```/g, (_, lang, code) => {
+    const idx = codeBlocks.length;
+    const label = esc((lang || "text").trim() || "text");
+    const safeCode = esc(code.replace(/\r?\n$/, ""));
+    codeBlocks.push(
+      `<div class="code-block"><div class="code-block-header"><span>${label}</span><button type="button" class="btn btn-secondary btn-sm code-copy-btn">Copy</button></div><pre><code>${safeCode}</code></pre></div>`
+    );
+    return `\n@@CODE_BLOCK_${idx}@@\n`;
+  });
+
+  function formatInline(segment) {
+    const inlineCodes = [];
+    let s = segment.replace(/`([^`\n]+)`/g, (_, inner) => {
+      const idx = inlineCodes.length;
+      inlineCodes.push(`<code>${esc(inner)}</code>`);
+      return `@@INLINE_CODE_${idx}@@`;
+    });
+    s = esc(s);
+    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => {
+      return `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+    });
+    s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    s = s.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, "$1<em>$2</em>");
+    s = s.replace(/@@INLINE_CODE_(\d+)@@/g, (_, i) => inlineCodes[Number(i)] || "");
+    return s;
+  }
+
+  const lines = withPlaceholders.split(/\r?\n/);
+  const out = [];
+  let listType = null;
+  const closeList = () => {
+    if (listType) {
+      out.push(`</${listType}>`);
+      listType = null;
+    }
+  };
+
+  for (const line of lines) {
+    const cbMatch = line.trim().match(/^@@CODE_BLOCK_(\d+)@@$/);
+    if (cbMatch) {
+      closeList();
+      out.push(codeBlocks[Number(cbMatch[1])] || "");
+      continue;
+    }
+    const hMatch = line.match(/^(#{1,3})\s+(.+)$/);
+    if (hMatch) {
+      closeList();
+      const lvl = Math.min(4, hMatch[1].length + 1);
+      out.push(`<h${lvl}>${formatInline(hMatch[2])}</h${lvl}>`);
+      continue;
+    }
+    const ulMatch = line.match(/^\s*[-*]\s+(.+)$/);
+    if (ulMatch) {
+      if (listType !== "ul") {
+        closeList();
+        out.push("<ul>");
+        listType = "ul";
+      }
+      out.push(`<li>${formatInline(ulMatch[1])}</li>`);
+      continue;
+    }
+    const olMatch = line.match(/^\s*\d+\.\s+(.+)$/);
+    if (olMatch) {
+      if (listType !== "ol") {
+        closeList();
+        out.push("<ol>");
+        listType = "ol";
+      }
+      out.push(`<li>${formatInline(olMatch[1])}</li>`);
+      continue;
+    }
+    closeList();
+    if (!line.trim()) {
+      continue;
+    }
+    out.push(`<p>${formatInline(line)}</p>`);
+  }
+  closeList();
+  return out.join("");
+}
+
+export function bindCodeCopyButtons(rootEl) {
+  if (!rootEl) return;
+  rootEl.querySelectorAll(".code-copy-btn").forEach((btn) => {
+    if (btn.dataset.copyBound) return;
+    btn.dataset.copyBound = "1";
+    btn.addEventListener("click", async () => {
+      const codeEl = btn.closest(".code-block")?.querySelector("pre code");
+      if (!codeEl) return;
+      try {
+        await navigator.clipboard.writeText(codeEl.textContent || "");
+        btn.textContent = "Copied!";
+        setTimeout(() => { btn.textContent = "Copy"; }, 1200);
+      } catch {
+        btn.textContent = "Copy failed";
+      }
+    });
+  });
+}
+
+export function showFormModal({ title, fields = [], submitLabel = "Save" }) {
+  return new Promise((resolve) => {
+    const backdrop = document.createElement("div");
+    backdrop.className = "modal-backdrop";
+
+    const fieldsHtml = fields
+      .map((f) => {
+        if (f.type === "select") {
+          const opts = (f.options || [])
+            .map((o) => `<option value="${esc(o.value)}" ${o.value === f.value ? "selected" : ""}>${esc(o.label)}</option>`)
+            .join("");
+          return `<label><span>${esc(f.label)}</span><select data-field="${esc(f.name)}">${opts}</select></label>`;
+        }
+        if (f.type === "textarea") {
+          return `<label><span>${esc(f.label)}</span><textarea data-field="${esc(f.name)}" rows="${f.rows || 3}" placeholder="${esc(f.placeholder || "")}" ${f.required ? "required" : ""}>${esc(f.value || "")}</textarea></label>`;
+        }
+        return `<label><span>${esc(f.label)}</span><input type="${esc(f.type || "text")}" data-field="${esc(f.name)}" value="${esc(f.value || "")}" placeholder="${esc(f.placeholder || "")}" ${f.required ? "required" : ""} /></label>`;
+      })
+      .join("");
+
+    backdrop.innerHTML = `
+      <div class="modal-dialog" role="dialog" aria-modal="true">
+        <div class="modal-header">
+          <h3>${esc(title)}</h3>
+          <button type="button" class="icon-btn" data-modal-cancel>✕</button>
+        </div>
+        <form class="stack-form" id="modal-dyn-form">
+          ${fieldsHtml}
+          <div class="modal-actions">
+            <button type="button" class="btn btn-secondary btn-sm" data-modal-cancel>Cancel</button>
+            <button type="submit" class="btn btn-primary btn-sm">${esc(submitLabel)}</button>
+          </div>
+        </form>
+      </div>
+    `;
+
+    document.body.appendChild(backdrop);
+    const firstInput = backdrop.querySelector("input, select, textarea");
+    if (firstInput) firstInput.focus();
+
+    const cleanup = (val) => {
+      backdrop.remove();
+      resolve(val);
+    };
+
+    backdrop.querySelectorAll("[data-modal-cancel]").forEach((btn) => {
+      btn.addEventListener("click", () => cleanup(null));
+    });
+    backdrop.addEventListener("click", (e) => {
+      if (e.target === backdrop) cleanup(null);
+    });
+    backdrop.querySelector("#modal-dyn-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const result = {};
+      fields.forEach((f) => {
+        const el = backdrop.querySelector(`[data-field="${f.name}"]`);
+        result[f.name] = el ? el.value : "";
+      });
+      cleanup(result);
+    });
+  });
+}
+
+export function showConfirmModal({ title, message, confirmLabel = "Confirm", danger = false }) {
+  return new Promise((resolve) => {
+    const backdrop = document.createElement("div");
+    backdrop.className = "modal-backdrop";
+    backdrop.innerHTML = `
+      <div class="modal-dialog" role="dialog" aria-modal="true">
+        <div class="modal-header">
+          <h3>${esc(title)}</h3>
+          <button type="button" class="icon-btn" data-modal-no>✕</button>
+        </div>
+        <p class="small" style="margin:0;">${esc(message)}</p>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-secondary btn-sm" data-modal-no>Cancel</button>
+          <button type="button" class="btn ${danger ? "btn-danger" : "btn-primary"} btn-sm" data-modal-yes>${esc(confirmLabel)}</button>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(backdrop);
+
+    const cleanup = (val) => {
+      backdrop.remove();
+      resolve(val);
+    };
+    backdrop.querySelectorAll("[data-modal-no]").forEach((b) => b.addEventListener("click", () => cleanup(false)));
+    backdrop.querySelector("[data-modal-yes]").addEventListener("click", () => cleanup(true));
+    backdrop.addEventListener("click", (e) => {
+      if (e.target === backdrop) cleanup(false);
+    });
+  });
+}
+
+export function renderTopbar(activeNav, user, org) {
+  const headerEl = document.getElementById("app-topbar");
+  const bannerEl = document.getElementById("monitoring-banner");
+  const isAdmin = Number(user.access_level) === 1;
+
+  if (headerEl) {
+    headerEl.innerHTML = `
+      <div class="topbar-left">
+        <span class="brand-badge">AODLF</span>
+        <strong>${esc(org.org_name)}</strong>
+        <nav class="main-nav">
+          <a href="/classroom" class="nav-link ${activeNav === "classroom" ? "active" : ""}">Classroom</a>
+          <a href="/repositories" class="nav-link ${activeNav === "repositories" ? "active" : ""}">Repositories</a>
+          <a href="/research" class="nav-link ${activeNav === "research" ? "active" : ""}">Research</a>
+          ${isAdmin ? `<a href="/admin" class="nav-link ${activeNav === "admin" ? "active" : ""}">Admin Settings</a>` : ""}
+        </nav>
+      </div>
+      <div class="topbar-right">
+        <span class="pill">${esc(user.display_name)} · ${esc(user.role_label || `L${user.access_level}`)} (L${esc(user.access_level)})</span>
+        <button type="button" id="logout-btn" class="btn btn-secondary btn-sm">Sign Out</button>
+      </div>
+    `;
+    document.getElementById("logout-btn").addEventListener("click", async () => {
+      try {
+        await apiFetch("/api/auth/logout", { method: "POST" });
+      } catch {
+        // ignore
+      }
+      setToken(null);
+      window.location.href = "/login";
+    });
+  }
+
+  if (bannerEl) {
+    bannerEl.textContent = org.monitoring_notice || "";
+  }
+}
+
+export async function bootstrapAuthenticatedPage(activeNav) {
+  if (!getToken()) {
+    window.location.href = "/login";
+    return null;
+  }
+  const me = await apiFetch("/api/auth/me");
+  if (activeNav === "admin" && Number(me.user.access_level) !== 1) {
+    window.location.href = "/classroom";
+    return null;
+  }
+  renderTopbar(activeNav, me.user, me.org);
+  return me;
+}

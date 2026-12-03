@@ -3,8 +3,25 @@ proj-idea/*
 IDEA.md
 implementation_tracker.md
 .env
+.env.*
+!.env.example
 Mid-Semester Presentation/*
 .vscode/*
 **/__pycache__/
-**.pyc
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
 data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.log
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.DS_Store
+Thumbs.db

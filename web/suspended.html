@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Account Suspended — AODLF</title>
+  <link rel="stylesheet" href="/static/css/app.css" />
+</head>
+<body>
+  <section class="centered-shell">
+    <div class="card auth-card">
+      <div class="alert alert-error">
+        <h2>Account Suspended</h2>
+        <p id="suspended-message">Your account has been suspended by an administrator.</p>
+        <p class="small"><strong>Reason:</strong> <span id="suspended-reason">—</span></p>
+        <p class="small muted"><strong>Suspended At:</strong> <span id="suspended-at">—</span></p>
+      </div>
+      <p class="muted small">
+        Your stored data has not been erased, but access to the chat interface and organization resources is blocked until an administrator lifts the suspension.
+      </p>
+      <a href="/login" class="btn btn-secondary">Back to Sign In</a>
+    </div>
+  </section>
+  <script type="module" src="/static/js/page-suspended.js"></script>
+</body>
+</html>

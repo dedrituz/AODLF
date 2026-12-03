@@ -7,7 +7,7 @@ model load verification with informative animations, and streaming chat.
 import asyncio
 import sys
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from rich.console import Console
 from rich.live import Live
 from rich.markdown import Markdown
@@ -193,6 +193,7 @@ class CLIApp:
         table.add_column("#", style="bold yellow", width=4)
         table.add_column("Model ID", style="bold white")
         table.add_column("Parameters", style="cyan")
+        table.add_column("Size", style="blue")
         table.add_column("Context Window", style="magenta")
         table.add_column("Pricing / Cost", style="green")
         table.add_column("Capabilities", style="white")
@@ -200,7 +201,7 @@ class CLIApp:
         model_map: Dict[str, ModelInfo] = {}
         for idx, m in enumerate(models, 1):
             pricing_str = "Local / Free ($0.00)" if m.is_local else f"${m.cost_per_1m_input:.2f}/M in, ${m.cost_per_1m_output:.2f}/M out"
-            table.add_row(str(idx), m.id, m.parameter_size, f"{m.context_length:,} tokens", pricing_str, m.display_tag)
+            table.add_row(str(idx), m.id, m.parameter_size, m.size_display, f"{m.context_length:,} tokens", pricing_str, m.display_tag)
             model_map[str(idx)] = m
             model_map[m.id.lower()] = m
 
@@ -367,7 +368,7 @@ class CLIApp:
             console.print(
                 Panel(
                     "[yellow]ℹ Multimodal Notice: No vision model is configured for this session.\n"
-                    "All attached images will be automatically processed through the lightweight OCR pipeline.[/yellow]",
+                    "High-density text images will use OCR automatically; low text-density images will trigger a confirmation safeguard.[/yellow]",
                     border_style="yellow"
                 )
             )
@@ -375,12 +376,47 @@ class CLIApp:
         console.print(
             Panel(
                 f"[bold green]Chat Mode Active[/bold green] | Provider: [cyan]{session_st.active_provider_id.upper()}[/cyan] | "
-                f"Mode: [yellow]{f'Override ({session_st.override_model})' if session_st.override_model else 'Smart Routing'}[/yellow]\n"
-                f"[dim]Attach files using full path in quotes (e.g. \"C:\\path\\to\\file.pdf\"). Commands: /help, /list, /debug, /route, /compact, /back, /exit[/dim]",
+                f"Routing: [yellow]{f'Override ({session_st.override_model})' if session_st.override_model else 'Smart Routing'}[/yellow] | "
+                f"Learning: [magenta]{session_st.learning_mode.upper()}[/magenta]\n"
+                f"[dim]Attach files using full path in quotes (e.g. \"C:\\path\\to\\file.pdf\") or /attach <path>. "
+                f"Commands: /help, /rag, /images, /promote-image, /mode, /debug, /compact, /back, /exit[/dim]",
                 title=f"Session: {session_st.title}",
                 border_style="green"
             )
         )
+
+        async def low_density_callback(
+            low_density_images: List[Dict[str, Any]],
+            target_model: str,
+            avail_vision: Optional[str],
+        ) -> str:
+            img_lines = "\n".join(
+                f"  • [bold]{img['file_name']}[/bold] (text density: {img['text_density']:.1%}, id: {img['image_id']})"
+                for img in low_density_images
+            )
+            console.print(
+                Panel(
+                    f"[bold yellow]⚠ Low Text-Density Image Safeguard[/bold yellow]\n"
+                    f"The following attached image(s) are primarily visual:\n{img_lines}\n\n"
+                    f"Target model [bold cyan]{target_model}[/bold cyan] is [bold]text-only[/bold] and cannot inspect raw pixels.\n"
+                    f"Proceeding will process these image(s) as [bold]OCR-only text[/bold] in the active context.",
+                    title="Vision Capability Warning",
+                    border_style="yellow",
+                )
+            )
+            if avail_vision:
+                ans = Prompt.ask(
+                    f"[bold yellow]Confirm action[/bold yellow] ([green]y[/green]=OCR-only / [cyan]v[/cyan]=Switch to '{avail_vision}' / [red]c[/red]=Cancel)",
+                    choices=["y", "v", "c"],
+                    default="v",
+                )
+                return {"y": "ocr", "v": "vision", "c": "cancel"}[ans]
+            ans = Prompt.ask(
+                "[bold yellow]Proceed with OCR-only extraction?[/bold yellow] ([green]y[/green]=OCR-only / [red]c[/red]=Cancel)",
+                choices=["y", "c"],
+                default="y",
+            )
+            return {"y": "ocr", "c": "cancel"}[ans]
 
         while self.running:
             try:
@@ -411,9 +447,20 @@ class CLIApp:
 
             console.print("[dim]Assistant is processing...[/dim]")
 
-            async for chunk in self.orchestrator.process_turn_stream(user_input=user_input):
+            async for chunk in self.orchestrator.process_turn_stream(
+                user_input=user_input,
+                low_density_callback=low_density_callback,
+            ):
                 if chunk.event_type == "status":
+                    if in_thinking:
+                        in_thinking = False
+                        console.print()
                     console.print(f"[dim italic]⚡ {chunk.content}[/dim italic]")
+                elif chunk.event_type == "warning":
+                    if in_thinking:
+                        in_thinking = False
+                        console.print()
+                    console.print(Panel(f"[yellow]{chunk.content}[/yellow]", title="Warning", border_style="yellow"))
                 elif chunk.event_type == "thought_delta":
                     if not in_thinking:
                         in_thinking = True
@@ -442,10 +489,28 @@ class CLIApp:
                 elapsed = last_metadata.get("elapsed_seconds", 0)
                 tok_sec = last_metadata.get("tokens_per_second", 0)
                 routing_info = last_metadata.get("routing", {})
+                delegation_info = last_metadata.get("delegation", {})
                 model_used = routing_info.get("model", "")
                 tier_used = routing_info.get("tier", "")
+                if delegation_info.get("switched") and delegation_info.get("hops"):
+                    hops = delegation_info["hops"]
+                    trail = [f"{hops[0]['from_model']} [{hops[0]['from_tier']}]"]
+                    for h in hops:
+                        trail.append(f"{h['to_model']} [{h['to_tier']}]")
+                    model_display = " -> ".join(trail)
+                else:
+                    model_display = f"{model_used} [{tier_used}]"
+                rag_info = last_metadata.get("rag", {})
 
-                meta_line = f"[dim]Time: {elapsed}s | Speed: {tok_sec} tok/s | Model: {model_used} [{tier_used}][/dim]"
+                rag_suffix = ""
+                if rag_info:
+                    doc_hits = rag_info.get("retrieved_doc_chunks", 0)
+                    mem_hits = rag_info.get("recalled_episodic_turns", 0)
+                    ctx_tok = rag_info.get("active_context_tokens", 0)
+                    mode_lbl = rag_info.get("learning_mode", "exploration")
+                    rag_suffix = f" | Mode: {mode_lbl} | RAG: {doc_hits} doc, {mem_hits} mem | Ctx: {ctx_tok} tok"
+
+                meta_line = f"[dim]Time: {elapsed}s | Speed: {tok_sec} tok/s | Model: {model_display}{rag_suffix}[/dim]"
                 console.print(meta_line)
 
                 suggestions = last_metadata.get("suggestions", [])
@@ -501,6 +566,8 @@ def start_cli():
         asyncio.run(app.main_loop())
     except KeyboardInterrupt:
         console.print("\n[dim]Process interrupted by user. Exiting.[/dim]")
+    finally:
+        app.orchestrator.shutdown()
 
 
 if __name__ == "__main__":

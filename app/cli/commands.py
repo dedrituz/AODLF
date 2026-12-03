@@ -11,6 +11,7 @@ from rich.table import Table
 
 from app.config.env_manager import EnvManager
 from app.core.orchestrator import BackendOrchestrator
+from app.multimodal.doc_loader import PathValidationError
 from app.providers.manager import ProviderManager
 from app.routing.system_scanner import SystemScanner
 
@@ -39,8 +40,13 @@ class CommandHandler:
         CommandHelp("/debug", "", "Inspect internal state, token counts, routing rules, and recent logs.", "all"),
         CommandHelp("/route", "", "View or adjust smart model routing tier assignments.", "chat"),
         CommandHelp("/model", "<model_name>", "Override active model or switch to a specific model.", "chat"),
-        CommandHelp("/compact", "", "Manually force context compaction to free memory.", "chat"),
-        CommandHelp("/clear", "", "Clear conversation history for the current session.", "chat"),
+        CommandHelp("/mode", "<exploration|classroom>", "Switch between open Exploration and strict RAG Classroom mode.", "chat"),
+        CommandHelp("/attach", "<absolute_path>", "Pre-index a document or OCR image into the RAG store.", "chat"),
+        CommandHelp("/rag", "", "Inspect RAG documents, embedding backend, and episodic memory state.", "chat"),
+        CommandHelp("/images", "", "List dynamically tracked images, densities, OCR status, and promotion states.", "chat"),
+        CommandHelp("/promote-image", "<id|filename|all>", "Upgrade an OCR image to direct visual attachment for vision models.", "chat"),
+        CommandHelp("/compact", "", "Manually force context compaction & archive turns to Episodic RAG.", "chat"),
+        CommandHelp("/clear", "", "Clear chat history, images, episodic memory, and the RAG store.", "chat"),
         CommandHelp("/back", "", "Go back to the previous menu / provider selection.", "chat"),
         CommandHelp("/exit", "", "Exit the application (/bye, /close, /quit).", "all"),
     ]
@@ -99,6 +105,7 @@ class CommandHandler:
 
         table.add_row("Session Title", st.title)
         table.add_row("Active Provider", st.active_provider_id)
+        table.add_row("Learning Mode", st.learning_mode.upper())
         table.add_row("Routing Mode", f"Override: {st.override_model}" if st.override_model else "Smart Routing Active")
         if self.orchestrator.tier_assignment:
             ta = self.orchestrator.tier_assignment
@@ -107,12 +114,91 @@ class CommandHandler:
             table.add_row("Tier - Vision", ta.vision_model or "None (OCR Fallback Active)")
             table.add_row("Tier - Default", ta.default_model)
 
+        rag_diag = self.orchestrator.rag_engine.get_diagnostics()
         table.add_row("Conversation Turns", str(st.turn_count))
-        table.add_row("Messages in Context", str(len(cm.messages)))
+        table.add_row("Messages in Working Memory", str(len(cm.messages)))
         table.add_row("Estimated Active Tokens", str(cm.get_total_tokens()))
         table.add_row("Has Compacted Summary", "Yes" if cm.compacted_summary else "No")
+        table.add_row("RAG Embedding Model", f"{rag_diag['embedding_model']} ({rag_diag['embedding_backend']})")
+        table.add_row("RAG Indexed Documents", str(rag_diag["active_document_count"]))
+        table.add_row("Episodic RAG Turns", str(rag_diag["episodic_turn_count"]))
+        table.add_row("Dynamic Images Stored", str(len(self.orchestrator.image_registry.get_all())))
 
         console.print(table)
+        console.print()
+
+    def show_images_status(self) -> None:
+        """Displays all dynamically tracked session images and their projection state."""
+        artifacts = self.orchestrator.image_registry.get_all()
+        if not artifacts:
+            console.print("[dim]No images attached in the current session.[/dim]\n")
+            return
+
+        table = Table(title="Dynamic Session Image Registry", show_header=True, header_style="bold cyan")
+        table.add_column("ID", style="bold yellow")
+        table.add_column("File Name", style="white")
+        table.add_column("Density", style="magenta")
+        table.add_column("Original Route", style="cyan")
+        table.add_column("Status", style="green")
+        table.add_column("OCR Text", style="white")
+        table.add_column("Turn", style="dim")
+
+        for art in artifacts:
+            ocr_badge = f"Yes ({len(art.ocr_text or '')} chars)" if art.has_readable_ocr else ("Attempted" if art.ocr_text else "No")
+            table.add_row(
+                art.image_id,
+                art.file_name,
+                f"{art.text_density:.1%}",
+                art.original_method,
+                art.current_status,
+                ocr_badge,
+                str(art.turn_index),
+            )
+        console.print(table)
+        console.print()
+
+    def show_rag_status(self) -> None:
+        """Displays detailed RAG document index and dual-layer memory diagnostics."""
+        st = self.orchestrator.session_state
+        cm = self.orchestrator.context_manager
+        diag = self.orchestrator.rag_engine.get_diagnostics()
+
+        summary_table = Table(title="RAG & Dual-Layer Context Status", show_header=False)
+        summary_table.add_column("Metric", style="bold cyan")
+        summary_table.add_column("Value", style="white")
+
+        summary_table.add_row("Learning Mode", f"[bold yellow]{st.learning_mode.upper()}[/bold yellow]")
+        summary_table.add_row("Embedding Backend", f"{diag['embedding_model']} ({diag['embedding_backend']})")
+        summary_table.add_row("Working Memory Messages", str(len(cm.messages)))
+        summary_table.add_row("Working Memory Tokens", f"{cm.get_total_tokens():,} / {cm.max_context_tokens:,}")
+        summary_table.add_row("Cumulative Summary Active", "Yes" if cm.compacted_summary else "No")
+        summary_table.add_row("Episodic Memory Turns", str(diag["episodic_turn_count"]))
+        summary_table.add_row("Episodic Total Vectors", str(diag["episodic_items_count"]))
+        summary_table.add_row("Active Indexed Documents", str(diag["active_document_count"]))
+
+        console.print(summary_table)
+
+        docs = diag.get("active_documents", [])
+        if docs:
+            docs_table = Table(title="Indexed Session Documents", show_header=True, header_style="bold green")
+            docs_table.add_column("File Name", style="bold yellow")
+            docs_table.add_column("Type", style="cyan")
+            docs_table.add_column("Tokens", style="magenta")
+            docs_table.add_column("Chunks", style="green")
+            docs_table.add_column("Pages / Sections", style="white")
+
+            for d in docs:
+                pages_info = f"{d['page_count']} pages" if d.get("page_count") else f"{d['headings_count']} headings"
+                docs_table.add_row(
+                    d["file_name"],
+                    d["file_type"].upper(),
+                    f"~{d['total_tokens']:,}",
+                    str(d["total_chunks"]),
+                    pages_info,
+                )
+            console.print(docs_table)
+        else:
+            console.print("[dim]No documents indexed yet. Paste an absolute path or run /attach <path>.[/dim]")
         console.print()
 
     async def handle_command(self, cmd_text: str, current_scope: str = "menu") -> Tuple[bool, Optional[str]]:
@@ -221,7 +307,8 @@ class CommandHandler:
                             tiers.append("[Default]")
                         tier_tag = " ".join(tiers) if tiers else "[dim]-[/dim]"
 
-                        table.add_row(m.name, m.parameter_size, tier_tag, m.display_tag)
+                        size_label = f"{m.parameter_size} ({m.size_display})" if m.size_bytes else m.parameter_size
+                        table.add_row(m.name, size_label, tier_tag, m.display_tag)
                     console.print(table)
             return True, None
 
@@ -256,17 +343,92 @@ class CommandHandler:
                 console.print(f"[green]Override set: All subsequent prompts will route directly to '{m_name}'.[/green]")
             return True, None
 
+        if cmd == "/mode":
+            if not args:
+                console.print(
+                    f"[cyan]Current learning mode:[/cyan] [bold yellow]{self.orchestrator.session_state.learning_mode.upper()}[/bold yellow]\n"
+                    "[dim]Usage: /mode exploration  (open-domain) | /mode classroom  (strict RAG-grounded with citations)[/dim]"
+                )
+                return True, None
+            try:
+                new_mode = self.orchestrator.set_learning_mode(args[0])
+                desc = (
+                    "Strict RAG-grounded responses with citations from attached materials."
+                    if new_mode == "classroom"
+                    else "Open-domain exploration augmented with RAG context."
+                )
+                console.print(f"[green]Learning mode switched to [bold]{new_mode.upper()}[/bold]: {desc}[/green]")
+            except ValueError as ve:
+                console.print(f"[red]{ve}[/red]")
+            return True, None
+
+        if cmd in ["/rag", "/docs", "/context"]:
+            await self.orchestrator.rag_engine.embedder.discover_backend()
+            self.show_rag_status()
+            return True, None
+
+        if cmd == "/images":
+            self.show_images_status()
+            return True, None
+
+        if cmd == "/promote-image":
+            if not args:
+                console.print("[red]Usage: /promote-image <image_id|filename|all>[/red]")
+                return True, None
+            target = cmd_text.strip().split(maxsplit=1)[1].strip()
+            if target.lower() == "all":
+                ocr_imgs = self.orchestrator.image_registry.get_ocr_only_images()
+                for art in ocr_imgs:
+                    self.orchestrator.image_registry.promote_to_vision(art.image_id)
+                console.print(f"[green]Promoted {len(ocr_imgs)} OCR image(s) to direct Vision attachment.[/green]")
+            else:
+                art = self.orchestrator.image_registry.promote_to_vision(target)
+                if art:
+                    console.print(f"[green]✓ Promoted '{art.file_name}' ({art.image_id}) to direct Vision attachment.[/green]")
+                else:
+                    console.print(f"[red]Image '{target}' not found in session registry. Run /images to inspect IDs.[/red]")
+            return True, None
+
+        if cmd in ["/attach", "/index"]:
+            if not args:
+                console.print("[red]Usage: /attach <absolute_file_path>[/red]")
+                return True, None
+            raw_path = cmd_text.strip().split(maxsplit=1)[1].strip()
+            try:
+                console.print("[cyan]Parsing and indexing attachment into RAG...[/cyan]")
+                report, status_msg = await self.orchestrator.ingest_file_standalone(raw_path)
+                if report:
+                    console.print(f"[green]✓ {status_msg}[/green]")
+                else:
+                    console.print(f"[yellow]{status_msg}[/yellow]")
+            except PathValidationError as pe:
+                console.print(f"[red]Path Validation Error: {pe}[/red]")
+            except Exception as ex:
+                console.print(f"[red]Error indexing file: {ex}[/red]")
+            return True, None
+
         if cmd == "/compact":
-            res = self.orchestrator.context_manager.force_compact()
+            st = self.orchestrator.session_state
+            provider = self.provider_manager.get_provider(st.active_provider_id)
+            ta = self.orchestrator.tier_assignment
+            target_model = st.override_model or (ta.basic_model if ta else None)
+            if not provider or not target_model:
+                console.print("[red]Cannot compact: no active provider or model configured yet.[/red]")
+                return True, None
+            res = await self.orchestrator.context_manager.force_compact(provider, target_model)
             if res.compacted:
-                console.print(f"[green]Context compacted: {res.messages_condensed} messages condensed ({res.original_tokens} -> {res.new_tokens} tokens).[/green]")
+                console.print(
+                    f"[green]Context compacted & archived to Episodic RAG: {res.messages_condensed} messages condensed "
+                    f"({res.original_tokens} -> {res.new_tokens} tokens).[/green]"
+                )
             else:
                 console.print("[yellow]Context is already minimal, no compaction needed.[/yellow]")
             return True, None
 
         if cmd == "/clear":
-            self.orchestrator.context_manager.clear_history()
-            console.print("[green]Chat history cleared.[/green]")
+            self.orchestrator.context_manager.clear_history(clear_documents=True, clear_images=True)
+            self.orchestrator.session_state.turn_count = 0
+            console.print("[green]Chat history, images, episodic memory, and RAG store cleared.[/green]")
             return True, None
 
         console.print(f"[red]Unknown command '{cmd}'. Type /help to see available commands.[/red]")

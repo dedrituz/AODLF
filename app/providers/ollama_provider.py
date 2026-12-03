@@ -15,6 +15,7 @@ from app.providers.base import (
     ModelCapabilities,
     ModelInfo,
     StreamChunk,
+    is_non_generative_category,
 )
 
 
@@ -23,6 +24,7 @@ class OllamaProvider(BaseProvider):
 
     def __init__(self, base_url: str = "http://localhost:11434", api_key: Optional[str] = None):
         super().__init__(provider_id="ollama", base_url=base_url, api_key=api_key)
+        self._model_vision_cache: Dict[str, bool] = {}
 
     async def test_connection(self) -> Tuple[bool, str]:
         """Tests connectivity by querying the Ollama /api/version or /api/tags endpoint."""
@@ -44,8 +46,9 @@ class OllamaProvider(BaseProvider):
 
     async def list_models(self) -> List[ModelInfo]:
         """
-        Lists available models from Ollama.
-        Filters out embedding-only models (*embed*, *embedding*).
+        Lists generative models from Ollama.
+        Filters out non-generative models (e.g. embeddings, decision/classifier models)
+        that support neither thinking nor completion capabilities.
         """
         url = f"{self.base_url}/api/tags"
         models: List[ModelInfo] = []
@@ -57,53 +60,89 @@ class OllamaProvider(BaseProvider):
                 data = res.json()
                 for item in data.get("models", []):
                     name = item.get("name", "")
-                    # Note in task.txt: Models with "embed" or "embedding" are text embedding models and not LLMs
-                    is_embed = "embed" in name.lower() or "embedding" in name.lower()
-                    if is_embed:
+                    if not name:
                         continue
 
                     details = item.get("details", {})
-                    caps_list = item.get("capabilities", [])
-                    has_vision = "vision" in caps_list or "vis" in name.lower() or "vl" in name.lower()
-                    has_thinking = "thinking" in caps_list or "reason" in name.lower() or "r1" in name.lower()
-                    has_tools = "tools" in caps_list
+                    raw_size = item.get("size")
+                    size_bytes = int(raw_size) if isinstance(raw_size, (int, float)) and raw_size > 0 else None
+
+                    raw_caps = item.get("capabilities") or []
+                    has_projector_info = False
+
+                    if not raw_caps:
+                        try:
+                            show_res = await client.post(
+                                f"{self.base_url}/api/show",
+                                json={"name": name},
+                            )
+                            if show_res.status_code == 200:
+                                show_data = show_res.json()
+                                raw_caps = show_data.get("capabilities") or []
+                                has_projector_info = "projector_info" in show_data
+                        except Exception:
+                            pass
+
+                    caps_set = {c.lower() for c in raw_caps if isinstance(c, str)}
+
+                    if caps_set:
+                        has_embedding = ("embedding" in caps_set) or ("embed" in name.lower())
+                        has_thinking = "thinking" in caps_set
+                        has_completion = "completion" in caps_set
+                        has_vision = ("vision" in caps_set) or has_projector_info
+                        has_tools = "tools" in caps_set
+                        has_audio = "audio" in caps_set
+                    else:
+                        has_embedding = ("embed" in name.lower()) or ("embedding" in name.lower())
+                        is_non_gen = has_embedding or is_non_generative_category(name)
+                        has_thinking = False if is_non_gen else self._heuristic_thinking_check(name)
+                        has_completion = not is_non_gen
+                        has_vision = has_projector_info or self._heuristic_vision_check(name)
+                        has_tools = False
+                        has_audio = False
+
+                    capabilities = ModelCapabilities(
+                        completion=has_completion,
+                        vision=has_vision,
+                        tools=has_tools,
+                        thinking=has_thinking,
+                        audio=has_audio,
+                        embedding=has_embedding,
+                    )
+                    if not capabilities.supports_generation:
+                        continue
+
+                    self._model_vision_cache[name] = has_vision
 
                     param_size = details.get("parameter_size", "Unknown")
                     if param_size == "Unknown" and ":" in name:
-                        # e.g. gemma4:26b -> 26B
                         tag = name.split(":")[-1]
-                        if any(tag.endswith(x) for x in ["b", "m", "e4b"]):
+                        if any(tag.lower().endswith(x) for x in ["b", "m", "e4b"]):
                             param_size = tag.upper()
 
                     context_len = details.get("context_length", 8192)
                     quant = details.get("quantization_level", "N/A")
-                    family = details.get("family", "gemma")
+                    family = details.get("family", "generic")
 
-                    capabilities = ModelCapabilities(
-                        completion=True,
-                        vision=has_vision,
-                        tools=has_tools,
-                        thinking=has_thinking,
-                        audio="audio" in caps_list,
-                        embedding=False
+                    model_info = ModelInfo(
+                        id=name,
+                        name=name,
+                        provider_id="ollama",
+                        family=family,
+                        parameter_size=param_size,
+                        context_length=context_len,
+                        quantization=quant,
+                        capabilities=capabilities,
+                        cost_per_1m_input=0.0,
+                        cost_per_1m_output=0.0,
+                        is_local=True,
+                        size_bytes=size_bytes,
                     )
-
-                    models.append(
-                        ModelInfo(
-                            id=name,
-                            name=name,
-                            provider_id="ollama",
-                            family=family,
-                            parameter_size=param_size,
-                            context_length=context_len,
-                            quantization=quant,
-                            capabilities=capabilities,
-                            cost_per_1m_input=0.0,
-                            cost_per_1m_output=0.0,
-                            is_local=True,
-                            description=f"Local Ollama model ({param_size}, quant: {quant}, ctx: {context_len:,})"
-                        )
+                    size_note = f", {model_info.size_display}" if size_bytes else ""
+                    model_info.description = (
+                        f"Local Ollama model ({param_size}{size_note}, quant: {quant}, ctx: {context_len:,})"
                     )
+                    models.append(model_info)
         except Exception:
             return []
         return models
@@ -133,6 +172,29 @@ class OllamaProvider(BaseProvider):
         except Exception as e:
             return False, f"Failed to warm up model '{model}': {str(e)}"
 
+    async def model_supports_vision(self, model_id: str) -> bool:
+        """Checks Ollama capabilities cache or /api/show projector metadata for vision support."""
+        if model_id in self._model_vision_cache:
+            return self._model_vision_cache[model_id]
+
+        url = f"{self.base_url}/api/show"
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                res = await client.post(url, json={"name": model_id})
+                if res.status_code == 200:
+                    data = res.json()
+                    caps = data.get("capabilities", [])
+                    if caps:
+                        supports = ("vision" in caps) or ("projector_info" in data)
+                    else:
+                        supports = ("projector_info" in data) or self._heuristic_vision_check(model_id)
+                    self._model_vision_cache[model_id] = supports
+                    return supports
+        except Exception:
+            pass
+
+        return self._heuristic_vision_check(model_id)
+
     async def generate_stream(
         self,
         messages: List[Message],
@@ -145,10 +207,15 @@ class OllamaProvider(BaseProvider):
         """
         url = f"{self.base_url}/api/chat"
 
+        has_images_in_payload = any(bool(m.images) for m in messages)
+        supports_vision = (
+            await self.model_supports_vision(model) if has_images_in_payload else False
+        )
+
         formatted_messages = []
         for m in messages:
             msg_dict: Dict[str, Any] = {"role": m.role, "content": m.content}
-            if m.images:
+            if m.images and supports_vision:
                 msg_dict["images"] = m.images
             formatted_messages.append(msg_dict)
 

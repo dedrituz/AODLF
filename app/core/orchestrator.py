@@ -1,24 +1,45 @@
 """
 Central Backend Orchestrator & Decision Engine.
 Implements the end-to-end request lifecycle:
-Media Routing -> OCR / Vision -> Intelligent Routing -> Context Compaction -> Streaming Inference -> Post-Response Tasks.
+Attachment Ingestion (OCR/Vision/Document RAG + Dynamic Image Registry)
+-> Hybrid Retrieval -> Vision-Capability-Aware Routing & Low-Density Safeguard
+-> Dual-Layer Modality Projection & Compaction -> Streaming Inference (with Hierarchical Delegation & Vision Self-Promotion)
+-> Episodic Indexing.
 """
 
-import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 import re
-from typing import Any, AsyncIterator, Dict, List, Optional
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
+from app.config.settings import (
+    DEFAULT_SYSTEM_PROMPT,
+    RAG_TOP_K_DOC_CHUNKS,
+    RAG_TOP_K_EPISODIC,
+    TEXT_DENSITY_OCR_THRESHOLD,
+)
 from app.core.background_tasks import BackgroundIntelligence
 from app.core.context_manager import ContextManager
 from app.multimodal.context_formatter import AnnotatedContextObject
 from app.multimodal.doc_loader import DocumentLoader, PathValidationError
+from app.multimodal.image_store import ImageArtifact, ImageRegistry
 from app.multimodal.media_router import MediaRouter, MediaRoutingResult
-from app.providers.base import BaseProvider, Message, ModelInfo, StreamChunk
+from app.providers.base import BaseProvider, Message, StreamChunk
 from app.providers.manager import ProviderManager
+from app.rag.engine import DocumentIngestionReport, RAGEngine
+from app.routing.hierarchy import (
+    ATTACH_IMAGE_DIRECTIVE_RE,
+    DelegationDirective,
+    HierarchicalModelController,
+    could_be_directive_prefix,
+    parse_attach_image_directive,
+    parse_delegate_directive,
+)
 from app.routing.router import IntelligentRouter, RoutingDecision
-from app.routing.smart_assignment import SmartModelAssigner, TierAssignment
+from app.routing.smart_assignment import TierAssignment
+
+
+LowDensityCallback = Callable[[List[Dict[str, Any]], str, Optional[str]], Awaitable[str]]
 
 
 @dataclass
@@ -27,11 +48,12 @@ class SessionState:
     title: str = "New Conversation"
     active_provider_id: str = "ollama"
     active_mode: str = "smart_routing"  # "smart_routing" or "manual_override"
+    learning_mode: str = "exploration"  # "exploration" or "classroom"
     override_model: Optional[str] = None
     has_vision_model: bool = False
     turn_count: int = 0
     total_tokens_used: int = 0
-    system_prompt: str = "do not use markdown in your response."
+    system_prompt: str = DEFAULT_SYSTEM_PROMPT
 
 
 class BackendOrchestrator:
@@ -40,10 +62,25 @@ class BackendOrchestrator:
     def __init__(
         self,
         provider_manager: Optional[ProviderManager] = None,
-        context_manager: Optional[ContextManager] = None
+        context_manager: Optional[ContextManager] = None,
+        rag_engine: Optional[RAGEngine] = None,
+        image_registry: Optional[ImageRegistry] = None,
     ):
         self.provider_manager = provider_manager or ProviderManager()
-        self.context_manager = context_manager or ContextManager()
+        self.rag_engine = rag_engine or RAGEngine()
+        if context_manager is not None:
+            self.context_manager = context_manager
+            if self.context_manager.rag_engine is None:
+                self.context_manager.rag_engine = self.rag_engine
+            self.image_registry = image_registry or self.context_manager.image_registry
+            self.context_manager.image_registry = self.image_registry
+        else:
+            self.image_registry = image_registry or ImageRegistry()
+            self.context_manager = ContextManager(
+                rag_engine=self.rag_engine,
+                image_registry=self.image_registry,
+            )
+
         self.media_router = MediaRouter()
         self.tier_assignment: Optional[TierAssignment] = None
         self.router: Optional[IntelligentRouter] = None
@@ -54,48 +91,443 @@ class BackendOrchestrator:
         provider_id: str,
         tier_assignment: TierAssignment,
         override_model: Optional[str] = None,
-        system_prompt: Optional[str] = None
+        system_prompt: Optional[str] = None,
+        learning_mode: Optional[str] = None,
     ) -> None:
-        """Configures the current session with provider, routing assignments, and system prompt."""
+        """Configures the current session with provider, routing assignments, and modes."""
         self.session_state.active_provider_id = provider_id
         self.tier_assignment = tier_assignment
         self.session_state.has_vision_model = bool(tier_assignment.vision_model)
         self.session_state.override_model = override_model
         if system_prompt:
             self.session_state.system_prompt = system_prompt
+        if learning_mode:
+            self.set_learning_mode(learning_mode)
+        else:
+            self.context_manager.set_learning_mode(self.session_state.learning_mode)
         self.context_manager.set_system_prompt(self.session_state.system_prompt)
         self.router = IntelligentRouter(tier_assignment=tier_assignment, override_model=override_model)
 
-    def extract_file_paths(self, input_text: str) -> List[str]:
-        """
-        Extracts potential file path references from user input
-        (e.g., "C:\\path\\to\\file.txt", ".\\relative\\path.png", or quoted paths).
-        """
-        paths: List[str] = []
-        # Match paths in quotes
-        quoted = re.findall(r'["\']([^"\']+\.[a-zA-Z0-9]+)["\']', input_text)
-        paths.extend(quoted)
+    def set_learning_mode(self, mode: str) -> str:
+        """Switches between open-domain 'exploration' and strict RAG 'classroom' mode."""
+        self.context_manager.set_learning_mode(mode)
+        self.session_state.learning_mode = self.context_manager.learning_mode
+        return self.session_state.learning_mode
 
-        # Match unquoted Windows paths (C:\... or .\...)
-        unquoted = re.findall(r'(?:[a-zA-Z]:\\[^\s]+|\.\\[^\s]+|\/[^\s]+)', input_text)
-        for p in unquoted:
+    def extract_file_paths(self, input_text: str) -> List[str]:
+        """Extracts quoted or unquoted file path references from user input."""
+        paths: List[str] = []
+
+        quoted = re.findall(r'["\']([^"\']+\.[a-zA-Z0-9]+)["\']', input_text)
+        for p in quoted:
             if p not in paths:
                 paths.append(p)
 
+        unquoted = re.findall(
+            r'(?:[a-zA-Z]:\\[^\s"\']+|\.\.?[\\/][^\s"\']+|(?:^|\s)(/[^\s"\']+\.[a-zA-Z0-9]+))',
+            input_text,
+        )
+        for raw in unquoted:
+            cleaned = raw.strip().rstrip(".,;:!?)")
+            if cleaned and cleaned not in paths:
+                paths.append(cleaned)
+
         return paths
+
+    @staticmethod
+    def strip_file_paths_from_query(input_text: str, raw_paths: List[str]) -> str:
+        """Removes literal file path strings from prompt text for clean semantic querying."""
+        cleaned = input_text
+        for p in raw_paths:
+            cleaned = cleaned.replace(f'"{p}"', " ").replace(f"'{p}'", " ").replace(p, " ")
+        return re.sub(r"\s+", " ", cleaned).strip()
+
+    async def _index_ocr_artifact_to_rag(self, artifact: ImageArtifact) -> Optional[str]:
+        """Indexes readable OCR text from an ImageArtifact into RAG and returns its doc_id."""
+        if not artifact.has_readable_ocr:
+            return None
+        ocr_ctx = AnnotatedContextObject(
+            type="media_context",
+            source=str(artifact.file_path),
+            method="OCR",
+            confidence=artifact.ocr_confidence,
+            content=f"[IMAGE_OCR_START]\n{artifact.ocr_text}\n[IMAGE_OCR_END]",
+            metadata={
+                "text_density": artifact.text_density,
+                "file_type": "image_ocr",
+                "image_id": artifact.image_id,
+            },
+        )
+        report = await self.rag_engine.ingest_document(ocr_ctx)
+        return report.doc_id
+
+    async def ingest_file_standalone(self, raw_path: str) -> Tuple[Optional[DocumentIngestionReport], str]:
+        """
+        Validates, parses (DocumentLoader or OCR), and indexes a single file into RAG.
+        Shared by both CLI `/attach` and FastAPI `/api/rag/ingest`.
+        """
+        resolved = DocumentLoader.validate_and_resolve_path(raw_path)
+        if DocumentLoader.is_image(resolved):
+            density = self.media_router.estimate_text_density(resolved)
+            extracted, conf, engine_name = await self.media_router.extract_ocr_for_image(resolved)
+            artifact = ImageArtifact(
+                image_id=ImageRegistry.make_image_id(resolved),
+                file_path=resolved,
+                file_name=resolved.name,
+                base64_data=DocumentLoader.encode_image_base64(resolved),
+                text_density=density,
+                original_method="OCR",
+                turn_index=self.session_state.turn_count,
+                ocr_text=extracted,
+                ocr_confidence=conf,
+                ocr_engine_name=engine_name,
+                low_density_ocr_confirmed=density < TEXT_DENSITY_OCR_THRESHOLD,
+            )
+            registered = self.image_registry.register(artifact)
+            if not registered.has_readable_ocr:
+                return None, (
+                    f"Image '{resolved.name}' registered ({registered.image_id}, density {density:.1%}), "
+                    "but no OCR-readable text was extracted for vector indexing."
+                )
+            ocr_ctx = AnnotatedContextObject(
+                type="media_context",
+                source=str(resolved),
+                method="OCR",
+                confidence=conf,
+                content=extracted,
+                metadata={
+                    "file_type": "image_ocr",
+                    "text_density": density,
+                    "image_id": registered.image_id,
+                },
+            )
+            report = await self.rag_engine.ingest_document(ocr_ctx)
+            return report, (
+                f"OCR ({engine_name}) & RAG indexed '{resolved.name}' "
+                f"(id: {registered.image_id}, density: {density:.1%})"
+            )
+
+        doc_ctx = await DocumentLoader.load_document_async(resolved)
+        report = await self.rag_engine.ingest_document(doc_ctx)
+        cache_note = "cached" if report.cached else "newly indexed"
+        return report, (
+            f"Indexed '{report.file_name}' ({report.chunk_count} chunks, "
+            f"~{report.total_tokens:,} tokens, {cache_note} via {report.embedding_model})"
+        )
+
+    async def _stage_image_attachment(
+        self,
+        resolved_file: Path,
+        query_text: str,
+        turn_index: int,
+    ) -> Tuple[ImageArtifact, MediaRoutingResult]:
+        """Evaluates modality, encodes base64 once, and stages an ImageArtifact before commit."""
+        media_res: MediaRoutingResult = await self.media_router.decide_route(
+            image_path=resolved_file,
+            user_prompt=query_text,
+            has_vision_model=self.session_state.has_vision_model,
+        )
+        base64_data = DocumentLoader.encode_image_base64(resolved_file)
+        artifact = ImageArtifact(
+            image_id=ImageRegistry.make_image_id(resolved_file),
+            file_path=resolved_file,
+            file_name=resolved_file.name,
+            base64_data=base64_data,
+            text_density=media_res.text_density,
+            original_method=media_res.method,
+            turn_index=turn_index,
+            ocr_text=media_res.extracted_text if media_res.method == "OCR" else None,
+            ocr_confidence=media_res.confidence if media_res.method == "OCR" else 0.0,
+            ocr_engine_name=media_res.engine_name if media_res.method == "OCR" else None,
+        )
+        return artifact, media_res
+
+    def _promote_matching_ocr_images(self, prompt_text: str) -> List[ImageArtifact]:
+        """Promotes OCR-only images to direct Vision when the user explicitly requests visual inspection."""
+        ocr_only = self.image_registry.get_ocr_only_images()
+        if not ocr_only:
+            return []
+
+        lower = prompt_text.lower()
+        explicit_matches = [
+            art
+            for art in ocr_only
+            if art.file_name.lower() in lower
+            or Path(art.file_name).stem.lower() in lower
+            or art.image_id.lower() in lower
+        ]
+        targets = explicit_matches if explicit_matches else (ocr_only if len(ocr_only) == 1 else [ocr_only[-1]])
+        promoted: List[ImageArtifact] = []
+        for art in targets:
+            self.image_registry.promote_to_vision(art.image_id)
+            promoted.append(art)
+        return promoted
+
+    def _promote_images_for_delegation(self, target_ref: Optional[str]) -> List[ImageArtifact]:
+        """Promotes requested or OCR-only session images to direct vision attachments for a vision hop."""
+        if target_ref is None or target_ref.strip().lower() == "all":
+            ocr_list = self.image_registry.get_ocr_only_images()
+            if ocr_list:
+                for art in ocr_list:
+                    self.image_registry.promote_to_vision(art.image_id)
+                return ocr_list
+            return self.image_registry.get_all()
+
+        art = self.image_registry.promote_to_vision(target_ref)
+        if art is not None:
+            return [art]
+
+        ocr_list = self.image_registry.get_ocr_only_images()
+        if ocr_list:
+            for item in ocr_list:
+                self.image_registry.promote_to_vision(item.image_id)
+            return ocr_list
+        return self.image_registry.get_all()
+
+    async def _stream_with_hierarchical_interceptor(
+        self,
+        provider: BaseProvider,
+        hierarchy: HierarchicalModelController,
+        build_messages_fn: Callable[[bool, List[Any], List[str]], List[Message]],
+        allow_self_promote: bool,
+    ) -> AsyncIterator[Tuple[StreamChunk, List[ImageArtifact]]]:
+        """
+        Streams LLM output while buffering only long enough to intercept either:
+        - [[ATTACH_IMAGE:<id>]] for vision self-promotion, or
+        - [[DELEGATE:<tier>[:<ref>][|<reason>]]] for DAG-enforced hierarchical switching.
+        Yields (chunk, promoted_artifacts).
+        """
+        handoff_notes: List[str] = []
+        self_promotions_done = 0
+        blocked_retries = 0
+        disable_directives_once = False
+
+        for _iteration in range(5):
+            is_recovery_pass = disable_directives_once
+            allowed_targets = [] if is_recovery_pass else hierarchy.get_allowed_targets()
+            disable_directives_once = False
+
+            can_intercept_attach = (
+                allow_self_promote
+                and hierarchy.current_supports_vision
+                and bool(self.image_registry.get_ocr_only_images())
+                and self_promotions_done < 1
+            )
+            can_intercept = (
+                bool(allowed_targets)
+                or can_intercept_attach
+                or (hierarchy.allow_switching and not is_recovery_pass and blocked_retries < 1)
+            )
+
+            messages = build_messages_fn(
+                hierarchy.current_supports_vision,
+                allowed_targets,
+                handoff_notes,
+            )
+
+            prefix_buf = ""
+            committed = not can_intercept
+            intercepted_attach_id: Optional[str] = None
+            intercepted_delegate: Optional[DelegationDirective] = None
+            pending_metadata: Optional[StreamChunk] = None
+
+            async for chunk in provider.generate_stream(messages=messages, model=hierarchy.current_model):
+                if chunk.event_type == "content_delta":
+                    if committed:
+                        yield chunk, []
+                        continue
+
+                    prefix_buf += chunk.content
+                    if could_be_directive_prefix(prefix_buf):
+                        continue
+
+                    parsed_delegate = parse_delegate_directive(prefix_buf)
+                    if parsed_delegate is not None:
+                        intercepted_delegate = parsed_delegate
+                        break
+
+                    parsed_attach = parse_attach_image_directive(prefix_buf)
+                    if parsed_attach is not None:
+                        intercepted_attach_id = parsed_attach
+                        break
+
+                    committed = True
+                    yield StreamChunk(event_type="content_delta", content=prefix_buf), []
+                    prefix_buf = ""
+                elif chunk.event_type == "metadata":
+                    if committed:
+                        yield chunk, []
+                    else:
+                        pending_metadata = chunk
+                else:
+                    yield chunk, []
+
+            if not intercepted_delegate and not intercepted_attach_id and not committed and prefix_buf:
+                parsed_delegate = parse_delegate_directive(prefix_buf)
+                parsed_attach = parse_attach_image_directive(prefix_buf)
+                if parsed_delegate is not None:
+                    intercepted_delegate = parsed_delegate
+                elif parsed_attach is not None:
+                    intercepted_attach_id = parsed_attach
+                else:
+                    yield StreamChunk(event_type="content_delta", content=prefix_buf), []
+                    prefix_buf = ""
+                    committed = True
+
+            if intercepted_attach_id is not None:
+                if hierarchy.current_supports_vision and self_promotions_done < 1:
+                    promoted_list: List[ImageArtifact] = []
+                    if intercepted_attach_id.lower() == "all":
+                        ocr_list = self.image_registry.get_ocr_only_images()
+                        for art in ocr_list:
+                            self.image_registry.promote_to_vision(art.image_id)
+                            promoted_list.append(art)
+                    else:
+                        promoted_art = self.image_registry.promote_to_vision(intercepted_attach_id)
+                        if promoted_art is not None:
+                            promoted_list.append(promoted_art)
+
+                    if promoted_list:
+                        self_promotions_done += 1
+                        yield (
+                            StreamChunk(
+                                event_type="status",
+                                content=(
+                                    f"Vision model requested extra visual context — directly attaching "
+                                    f"'{promoted_list[0].file_name}' ({promoted_list[0].image_id}) and re-evaluating..."
+                                ),
+                            ),
+                            promoted_list,
+                        )
+                        continue
+
+                    if prefix_buf:
+                        yield StreamChunk(event_type="content_delta", content=prefix_buf), []
+                    if pending_metadata is not None:
+                        yield pending_metadata, []
+                    return
+
+                if not hierarchy.current_supports_vision and hierarchy.can_switch_to("vision")[0]:
+                    intercepted_delegate = DelegationDirective(
+                        target_tier="vision",
+                        target_ref=intercepted_attach_id,
+                        reason="Model requested direct image pixels",
+                    )
+                else:
+                    if prefix_buf:
+                        yield StreamChunk(event_type="content_delta", content=prefix_buf), []
+                    if pending_metadata is not None:
+                        yield pending_metadata, []
+                    return
+
+            if intercepted_delegate is not None:
+                if (
+                    intercepted_delegate.target_tier == "vision"
+                    and hierarchy.current_supports_vision
+                    and self_promotions_done < 1
+                    and self.image_registry.get_ocr_only_images()
+                ):
+                    promoted_arts = self._promote_images_for_delegation(intercepted_delegate.target_ref)
+                    if promoted_arts:
+                        self_promotions_done += 1
+                        yield (
+                            StreamChunk(
+                                event_type="status",
+                                content=(
+                                    f"Vision model requested extra visual context — directly attaching "
+                                    f"'{promoted_arts[0].file_name}' ({promoted_arts[0].image_id}) and re-evaluating..."
+                                ),
+                            ),
+                            promoted_arts,
+                        )
+                        continue
+
+                allowed, target_model, check_reason = hierarchy.can_switch_to(
+                    intercepted_delegate.target_tier
+                )
+                if allowed and target_model:
+                    promoted_arts: List[ImageArtifact] = []
+                    if intercepted_delegate.target_tier == "vision":
+                        promoted_arts = self._promote_images_for_delegation(
+                            intercepted_delegate.target_ref
+                        )
+
+                    new_supports_vision = await provider.model_supports_vision(target_model)
+                    if intercepted_delegate.reason:
+                        reason_text = intercepted_delegate.reason
+                    elif promoted_arts:
+                        names = ", ".join(a.file_name for a in promoted_arts)
+                        reason_text = f"Visual inspection requested for {names}"
+                    else:
+                        reason_text = (
+                            f"Model deliberated escalation to {intercepted_delegate.target_tier} tier"
+                        )
+
+                    hop = hierarchy.record_switch(
+                        target_tier=intercepted_delegate.target_tier,
+                        target_model=target_model,
+                        target_supports_vision=new_supports_vision,
+                        reason=reason_text,
+                        trigger="model_deliberation",
+                        promoted_image_ids=[a.image_id for a in promoted_arts],
+                    )
+                    handoff_notes.append(
+                        f"Delegated from {hop.from_model} [{hop.from_tier.upper()}] to "
+                        f"{hop.to_model} [{hop.to_tier.upper()}]: {reason_text}"
+                    )
+                    yield (
+                        StreamChunk(
+                            event_type="status",
+                            content=(
+                                f"Hierarchical delegation: '{hop.from_model}' [{hop.from_tier.upper()}] -> "
+                                f"'{hop.to_model}' [{hop.to_tier.upper()}] ({reason_text})."
+                            ),
+                        ),
+                        promoted_arts,
+                    )
+                    continue
+
+                yield (
+                    StreamChunk(
+                        event_type="status",
+                        content=(
+                            f"Blocked delegation to [{intercepted_delegate.target_tier.upper()}]: "
+                            f"{check_reason}"
+                        ),
+                    ),
+                    [],
+                )
+                if blocked_retries < 1:
+                    blocked_retries += 1
+                    disable_directives_once = True
+                    handoff_notes.append(
+                        f"Delegation to [{intercepted_delegate.target_tier.upper()}] was blocked ({check_reason}). "
+                        "Answer the user directly with your available context without emitting any delegation directives."
+                    )
+                    continue
+
+                if prefix_buf:
+                    yield StreamChunk(event_type="content_delta", content=prefix_buf), []
+                if pending_metadata is not None:
+                    yield pending_metadata, []
+                return
+
+            if pending_metadata is not None:
+                yield pending_metadata, []
+            return
 
     async def process_turn_stream(
         self,
         user_input: str,
-        attached_file_path: Optional[str] = None
+        attached_file_path: Optional[str] = None,
+        confirm_low_density_ocr: Optional[bool] = None,
+        low_density_callback: Optional[LowDensityCallback] = None,
     ) -> AsyncIterator[StreamChunk]:
-        """
-        Executes the full pipeline for a single user turn, yielding SSE-compatible StreamChunks.
-        """
+        """Executes the full RAG & multimodal-aware pipeline for a single turn."""
         if not self.tier_assignment or not self.router:
             yield StreamChunk(
                 event_type="error",
-                content="System not initialized! Please select a provider and model routing first."
+                content="System not initialized! Please select a provider and model routing first.",
             )
             return
 
@@ -103,181 +535,382 @@ class BackendOrchestrator:
         if not provider:
             yield StreamChunk(
                 event_type="error",
-                content=f"Active provider '{self.session_state.active_provider_id}' is unavailable."
+                content=f"Active provider '{self.session_state.active_provider_id}' is unavailable.",
             )
             return
 
         # 1. Detect & Validate File Attachments
-        paths_to_check = []
+        paths_to_check: List[str] = []
         if attached_file_path:
             paths_to_check.append(attached_file_path)
         else:
-            # Check if user mentioned paths directly in the prompt
-            extracted = self.extract_file_paths(user_input)
-            paths_to_check.extend(extracted)
+            paths_to_check.extend(self.extract_file_paths(user_input))
 
-        resolved_file: Optional[Path] = None
+        resolved_files: List[Path] = []
         for raw_p in paths_to_check:
             try:
-                resolved_file = DocumentLoader.validate_and_resolve_path(raw_p)
-                break
+                resolved = DocumentLoader.validate_and_resolve_path(raw_p)
+                if resolved not in resolved_files:
+                    resolved_files.append(resolved)
             except PathValidationError as pe:
                 yield StreamChunk(
                     event_type="error",
-                    content=f"Path Validation Error: {str(pe)}"
+                    content=f"Path Validation Error: {str(pe)}",
                 )
                 return
 
-        # 2. Multimodal / Media Branching Logic
-        annotated_contexts: List[AnnotatedContextObject] = []
-        vision_image_base64: Optional[str] = None
-        requires_vision_model = False
+        clean_query = self.strip_file_paths_from_query(user_input, paths_to_check)
+        next_turn_idx = self.session_state.turn_count + 1
 
-        if resolved_file:
+        # 2. Stage Images & Ingest Non-Image Documents
+        direct_contexts: List[AnnotatedContextObject] = []
+        inline_doc_ids_this_turn: Set[str] = set()
+        staged_images: List[ImageArtifact] = []
+
+        for resolved_file in resolved_files:
             if DocumentLoader.is_image(resolved_file):
-                yield StreamChunk(event_type="status", content="Analyzing image text density and modality...")
-                media_res: MediaRoutingResult = await self.media_router.decide_route(
-                    image_path=resolved_file,
-                    user_prompt=user_input,
-                    has_vision_model=self.session_state.has_vision_model
+                yield StreamChunk(
+                    event_type="status",
+                    content=f"Analyzing image '{resolved_file.name}' text density and modality...",
                 )
-
+                artifact, media_res = await self._stage_image_attachment(
+                    resolved_file=resolved_file,
+                    query_text=clean_query or user_input,
+                    turn_index=next_turn_idx,
+                )
+                staged_images.append(artifact)
                 if media_res.method == "OCR":
                     yield StreamChunk(
                         event_type="status",
-                        content=f"OCR successful (using {media_res.engine_name}) for '{resolved_file.name}'. Text added to context."
-                    )
-                    annotated_contexts.append(
-                        AnnotatedContextObject(
-                            type="media_context",
-                            source=str(resolved_file),
-                            method="OCR",
-                            confidence=media_res.confidence,
-                            content=f"[IMAGE_OCR_START]\n{media_res.extracted_text or '[Empty OCR Text]'}\n[IMAGE_OCR_END]",
-                            metadata={"text_density": media_res.text_density}
-                        )
+                        content=(
+                            f"OCR extracted via {media_res.engine_name or 'None'} for '{resolved_file.name}' "
+                            f"(density {media_res.text_density:.1%})."
+                        ),
                     )
                 else:
                     yield StreamChunk(
                         event_type="status",
-                        content=f"Image requires visual modality ({media_res.reason}); routing to Multimodal Vision model."
-                    )
-                    requires_vision_model = True
-                    vision_image_base64 = DocumentLoader.encode_image_base64(resolved_file)
-                    annotated_contexts.append(
-                        AnnotatedContextObject(
-                            type="media_context",
-                            source=str(resolved_file),
-                            method="Vision",
-                            confidence=media_res.confidence,
-                            content=f"[Image binary attached: {resolved_file.name}]",
-                            metadata={"text_density": media_res.text_density}
-                        )
+                        content=f"Image '{resolved_file.name}' staged for Vision ({media_res.reason}).",
                     )
             else:
-                yield StreamChunk(event_type="status", content=f"Parsing document '{resolved_file.name}' (Hybrid text & OCR)...")
+                yield StreamChunk(
+                    event_type="status",
+                    content=f"Parsing & indexing '{resolved_file.name}' into RAG...",
+                )
                 doc_ctx = await DocumentLoader.load_document_async(resolved_file)
-                annotated_contexts.append(doc_ctx)
+                report = await self.rag_engine.ingest_document(doc_ctx)
+                cache_note = "cache hit" if report.cached else "indexed"
+                yield StreamChunk(
+                    event_type="status",
+                    content=(
+                        f"RAG Ready ({cache_note}): '{report.file_name}' "
+                        f"({report.chunk_count} chunks, ~{report.total_tokens:,} tokens via {report.embedding_model})."
+                    ),
+                )
+                if report.is_small_doc and doc_ctx.content.strip():
+                    direct_contexts.append(doc_ctx)
+                    inline_doc_ids_this_turn.add(report.doc_id)
 
-        # 3. Intelligent Tiered Routing
-        # has_image must reflect the full context window, not just the current turn.
-        # A raw image binary from an earlier vision-path turn still lives in context and
-        # will be forwarded to the model — text-only models must remain excluded until
-        # the context is cleared. context_has_images() is False for OCR sessions because
-        # OCR stores extracted text only, preserving lightweight model routing for those.
-        current_turn_has_image = bool(resolved_file and DocumentLoader.is_image(resolved_file))
-        image_in_context = self.context_manager.context_has_images()
+        # 3. Decoupled Tiered Routing & Preliminary Model Vision Verification
+        new_image_needs_vision = any(a.original_method == "Vision" for a in staged_images)
+        active_images = self.context_manager.get_active_image_artifacts()
+        all_known_images = self.image_registry.get_all()
+        visual_followup = bool(active_images or all_known_images) and MediaRouter.prompt_needs_visual_inspection(
+            clean_query or user_input
+        )
+        turn_requires_vision = new_image_needs_vision or visual_followup
+
         yield StreamChunk(event_type="status", content="Evaluating query complexity & routing...")
         routing_decision: RoutingDecision = await self.router.route_prompt(
-            prompt=user_input,
+            prompt=clean_query or user_input,
             provider=provider,
             history=self.context_manager.messages,
-            has_image=requires_vision_model or image_in_context,
-            requires_vision_model=requires_vision_model
+            has_image=turn_requires_vision,
+            requires_vision_model=turn_requires_vision,
         )
-
-        # Re-classify with full context if the LLM indicates ambiguity (e.g., "needs_context")
-        if routing_decision.needs_more_context and len(self.context_manager.messages) > 1:
-            routing_decision = await self.router.route_prompt(
-                prompt=user_input,
-                provider=provider,
-                history=self.context_manager.messages,
-                has_image=requires_vision_model or image_in_context,
-                requires_vision_model=requires_vision_model
-            )
 
         selected_model = routing_decision.selected_model
+        target_supports_vision = await provider.model_supports_vision(selected_model)
+
+        candidate_images = active_images + staged_images
+        if candidate_images:
+            cap_label = "Vision-Capable" if target_supports_vision else "Text-Only"
+            yield StreamChunk(
+                event_type="status",
+                content=f"Model vision check: '{selected_model}' -> {cap_label}.",
+            )
+
+        # 4. Low Text-Density Text-Model Safeguard & High-Density Auto-OCR Projection
+        if not target_supports_vision and candidate_images:
+            for img in candidate_images:
+                if img.text_density >= TEXT_DENSITY_OCR_THRESHOLD and not img.ocr_text:
+                    ocr_text, conf, engine = await self.media_router.extract_ocr_for_image(img.file_path)
+                    img.ocr_text = ocr_text
+                    img.ocr_confidence = conf
+                    img.ocr_engine_name = engine
+                    if self.image_registry.get(img.image_id):
+                        self.image_registry.update_ocr(img.image_id, ocr_text, conf, engine, confirmed=False)
+                        doc_id = await self._index_ocr_artifact_to_rag(img)
+                        if doc_id:
+                            inline_doc_ids_this_turn.add(doc_id)
+
+            low_density_unconfirmed = [
+                img
+                for img in candidate_images
+                if img.text_density < TEXT_DENSITY_OCR_THRESHOLD and not img.low_density_ocr_confirmed
+            ]
+            if low_density_unconfirmed:
+                info_list = [
+                    {
+                        "image_id": img.image_id,
+                        "file_name": img.file_name,
+                        "text_density": img.text_density,
+                        "original_method": img.original_method,
+                    }
+                    for img in low_density_unconfirmed
+                ]
+                avail_vision = (
+                    self.tier_assignment.vision_model
+                    if (self.tier_assignment and self.tier_assignment.vision_model)
+                    else None
+                )
+
+                if confirm_low_density_ocr is True:
+                    decision = "ocr"
+                elif confirm_low_density_ocr is False:
+                    decision = "cancel"
+                elif low_density_callback is not None:
+                    decision = await low_density_callback(info_list, selected_model, avail_vision)
+                else:
+                    names_summary = ", ".join(
+                        f"'{i['file_name']}' ({i['text_density']:.1%})" for i in info_list
+                    )
+                    yield StreamChunk(
+                        event_type="warning",
+                        content=(
+                            f"Low text density detected on {names_summary} while targeting text-only model "
+                            f"'{selected_model}'. Confirm OCR-only fallback (`confirm_low_density_ocr=true`) "
+                            "or switch to a vision-capable model."
+                        ),
+                        metadata={
+                            "requires_confirmation": True,
+                            "action": "confirm_low_density_ocr",
+                            "model": selected_model,
+                            "available_vision_model": avail_vision,
+                            "images": info_list,
+                        },
+                    )
+                    return
+
+                if decision == "cancel":
+                    yield StreamChunk(
+                        event_type="status",
+                        content="Request cancelled due to low-density image on text-only model.",
+                    )
+                    return
+
+                if decision == "vision" and avail_vision:
+                    selected_model = avail_vision
+                    target_supports_vision = True
+                    routing_decision = RoutingDecision(
+                        tier="vision",
+                        selected_model=avail_vision,
+                        confidence=0.98,
+                        reason="User switched to vision model for low text-density image.",
+                        is_multimodal=True,
+                    )
+                    yield StreamChunk(
+                        event_type="status",
+                        content=f"Switched to Vision model '{selected_model}' for low-density image.",
+                    )
+                else:
+                    for img in low_density_unconfirmed:
+                        if not img.ocr_text:
+                            ocr_text, conf, engine = await self.media_router.extract_ocr_for_image(img.file_path)
+                            img.ocr_text = ocr_text
+                            img.ocr_confidence = conf
+                            img.ocr_engine_name = engine
+                        img.low_density_ocr_confirmed = True
+                        if img in staged_images and not self.session_state.has_vision_model:
+                            img.original_method = "OCR"
+                        if self.image_registry.get(img.image_id):
+                            self.image_registry.update_ocr(
+                                img.image_id,
+                                img.ocr_text or "",
+                                img.ocr_confidence,
+                                img.ocr_engine_name,
+                                confirmed=True,
+                            )
+                            doc_id = await self._index_ocr_artifact_to_rag(img)
+                            if doc_id:
+                                inline_doc_ids_this_turn.add(doc_id)
+                        yield StreamChunk(
+                            event_type="status",
+                            content=(
+                                f"Confirmed OCR-only fallback for '{img.file_name}' "
+                                f"(density {img.text_density:.1%}, engine: {img.ocr_engine_name or 'None'})."
+                            ),
+                        )
+
         yield StreamChunk(
             event_type="status",
-            content=f"Routed to [{routing_decision.tier.upper()}] model '{selected_model}' ({routing_decision.reason})"
+            content=f"Routed to [{routing_decision.tier.upper()}] model '{selected_model}' ({routing_decision.reason})",
         )
 
-        # 4. Context Assembly & Compaction Check
-        # Build user message content with annotated context blocks
-        final_prompt = user_input
-        if annotated_contexts:
-            context_blocks = "\n\n".join([ctx.to_prompt_block() for ctx in annotated_contexts])
-            final_prompt = f"{context_blocks}\n\nUser Query: {user_input}"
+        # 5. Commit Staged Images to Dynamic Registry & Handle Retroactive Visual Promotion
+        committed_image_ids: List[str] = []
+        for art in staged_images:
+            reg_art = self.image_registry.register(art)
+            committed_image_ids.append(reg_art.image_id)
+            doc_id = await self._index_ocr_artifact_to_rag(reg_art)
+            if doc_id:
+                inline_doc_ids_this_turn.add(doc_id)
 
-        images_payload = [vision_image_base64] if vision_image_base64 else None
-        self.context_manager.add_user_message(content=final_prompt, images=images_payload)
+        promoted_this_turn: List[str] = []
+        if target_supports_vision and visual_followup:
+            for promoted in self._promote_matching_ocr_images(clean_query or user_input):
+                promoted_this_turn.append(promoted.image_id)
+                yield StreamChunk(
+                    event_type="status",
+                    content=(
+                        f"Promoted OCR image '{promoted.file_name}' ({promoted.image_id}) "
+                        "to direct Vision attachment for visual query."
+                    ),
+                )
 
-        # Context Compaction
+        # 6. Hybrid RAG Retrieval (Document RAG + Episodic Conversation Memory)
+        rag_doc_contexts: List[AnnotatedContextObject] = []
+        if self.rag_engine.has_documents():
+            rag_doc_contexts = await self.rag_engine.retrieve_document_context(
+                query=clean_query,
+                top_k=RAG_TOP_K_DOC_CHUNKS,
+                exclude_doc_ids=list(inline_doc_ids_this_turn),
+                mode=self.session_state.learning_mode,
+            )
+            if rag_doc_contexts:
+                yield StreamChunk(
+                    event_type="status",
+                    content=f"RAG Retrieval: Selected {len(rag_doc_contexts)} relevant document block(s).",
+                )
+
+        episodic_contexts: List[AnnotatedContextObject] = []
+        if self.rag_engine.has_episodic_memory():
+            active_turns = self.context_manager.get_active_turn_indices()
+            episodic_contexts = await self.rag_engine.retrieve_episodic_memory(
+                query=clean_query or user_input,
+                exclude_turn_indices=active_turns,
+                top_k=RAG_TOP_K_EPISODIC,
+            )
+            if episodic_contexts:
+                yield StreamChunk(
+                    event_type="status",
+                    content=f"Memory Recall: Retrieved {len(episodic_contexts)} relevant past turn(s) from episodic RAG.",
+                )
+
+        all_active_contexts = direct_contexts + rag_doc_contexts + episodic_contexts
+
+        # 7. Clean Working Memory Storage, Compaction & Modality-Aware Context Projection
+        attached_names = [f.name for f in resolved_files]
+        self.context_manager.add_user_message(
+            content=clean_query or user_input,
+            images=None,  # Dynamic ImageRegistry handles vision vs text projection per model
+            metadata={
+                "turn_index": next_turn_idx,
+                "attached_files": attached_names,
+                "image_ids": committed_image_ids,
+            },
+        )
+
         compaction_res = await self.context_manager.check_and_compact(provider, selected_model)
         if compaction_res.compacted:
             yield StreamChunk(
                 event_type="status",
-                content=f"Context Compacted: condensed {compaction_res.messages_condensed} turns ({compaction_res.original_tokens} -> {compaction_res.new_tokens} tokens)"
+                content=(
+                    f"Context Compacted & Archived to Episodic RAG: condensed {compaction_res.messages_condensed} "
+                    f"messages ({compaction_res.original_tokens} -> {compaction_res.new_tokens} tokens)"
+                ),
             )
 
-        messages_for_llm = self.context_manager.get_context_for_inference()
+        hierarchy = HierarchicalModelController(
+            tier_assignment=self.tier_assignment,
+            initial_tier=routing_decision.tier,
+            initial_model=selected_model,
+            initial_supports_vision=target_supports_vision,
+            has_session_images=bool(self.image_registry.get_all()),
+            allow_switching=(self.session_state.override_model is None),
+        )
 
-        # 5. Execute Inference Stream
+        def build_inference_messages(
+            current_supports_vision: bool,
+            delegation_targets: List[Any],
+            handoff_notes: List[str],
+        ) -> List[Message]:
+            return self.context_manager.get_context_for_inference(
+                active_contexts=all_active_contexts,
+                supports_vision=current_supports_vision,
+                delegation_targets=delegation_targets,
+                handoff_notes=handoff_notes,
+            )
+
+        # 8. Streaming Inference with Hierarchical Delegation & Vision Promotion Interceptor
         full_response_text = ""
         total_eval_tokens = 0
         last_metadata: Dict[str, Any] = {}
 
-        async for chunk in provider.generate_stream(
-            messages=messages_for_llm,
-            model=selected_model
+        async for chunk, promoted_arts in self._stream_with_hierarchical_interceptor(
+            provider=provider,
+            hierarchy=hierarchy,
+            build_messages_fn=build_inference_messages,
+            allow_self_promote=True,
         ):
+            for p_art in promoted_arts:
+                if p_art.image_id not in promoted_this_turn:
+                    promoted_this_turn.append(p_art.image_id)
             if chunk.event_type == "content_delta":
                 full_response_text += chunk.content
             elif chunk.event_type == "metadata":
                 last_metadata = chunk.metadata
                 total_eval_tokens = chunk.metadata.get("eval_tokens", 0)
-
             yield chunk
 
-        # 6. Save Assistant Response & Trigger Background Tasks
+        final_model = hierarchy.current_model
+        final_tier = hierarchy.current_tier
+        final_supports_vision = hierarchy.current_supports_vision
+        delegation_meta = hierarchy.to_metadata()
+
+        # 9. Persist Working Memory, Visual Summaries & Episodic RAG
         self.context_manager.add_assistant_message(
             content=full_response_text,
-            metadata={"model": selected_model, "tier": routing_decision.tier}
+            metadata={
+                "model": final_model,
+                "tier": final_tier,
+                "turn_index": next_turn_idx,
+                "delegation_hops": delegation_meta["hops"],
+            },
         )
-        self.session_state.turn_count += 1
+        if final_supports_vision and full_response_text.strip():
+            summary_snippet = full_response_text.strip()[:300]
+            for art in self.image_registry.get_all():
+                if art.should_attach_for_vision and not art.vision_summary:
+                    self.image_registry.set_vision_summary(art.image_id, summary_snippet)
+
+        self.session_state.turn_count = next_turn_idx
         self.session_state.total_tokens_used += total_eval_tokens
 
-        # Background Task 1: Auto-titling on first turn
+        await self.rag_engine.index_conversation_turn(
+            turn_index=next_turn_idx,
+            user_text=clean_query or user_input,
+            assistant_text=full_response_text,
+            metadata={"attached_files": attached_names},
+        )
+
         if self.session_state.turn_count == 1:
             title = await BackgroundIntelligence.generate_auto_title(
                 provider=provider,
                 model=self.tier_assignment.basic_model,
-                user_prompt=user_input
+                user_prompt=clean_query or user_input,
             )
             self.session_state.title = title
-
-        """
-        # Follow-ups are not working thus have been commented out.
-
-        # Background Task 2: Predictive Follow-Up Questions
-        yield StreamChunk(event_type="status", content="Generating follow-up suggestions...")
-        suggestions = await BackgroundIntelligence.generate_predictive_questions(
-            provider=provider,
-            model=self.tier_assignment.basic_model,
-            user_prompt=user_input,
-            assistant_response=full_response_text
-        )
-        """
 
         yield StreamChunk(
             event_type="metadata",
@@ -285,13 +918,35 @@ class BackendOrchestrator:
             metadata={
                 **last_metadata,
                 "routing": {
-                    "tier": routing_decision.tier,
-                    "model": selected_model,
+                    "tier": final_tier,
+                    "model": final_model,
+                    "initial_tier": routing_decision.tier,
+                    "initial_model": selected_model,
                     "reason": routing_decision.reason,
-                    "confidence": routing_decision.confidence
+                    "confidence": routing_decision.confidence,
+                    "supports_vision": final_supports_vision,
                 },
-                #"suggestions": suggestions,
+                "delegation": delegation_meta,
+                "multimodal": {
+                    "registered_images": len(self.image_registry.get_all()),
+                    "promoted_this_turn": promoted_this_turn,
+                    "target_supports_vision": final_supports_vision,
+                },
+                "rag": {
+                    "learning_mode": self.session_state.learning_mode,
+                    "indexed_documents": len(self.rag_engine.session_documents),
+                    "retrieved_doc_chunks": len(rag_doc_contexts),
+                    "direct_doc_blocks": len(direct_contexts),
+                    "recalled_episodic_turns": len(episodic_contexts),
+                    "active_context_tokens": self.context_manager.get_total_tokens(),
+                    "embedding_model": self.rag_engine.embedder.active_model_id,
+                },
                 "session_title": self.session_state.title,
-                "total_tokens_used": self.session_state.total_tokens_used
-            }
+                "total_tokens_used": self.session_state.total_tokens_used,
+            },
         )
+
+    def shutdown(self) -> None:
+        """Clears active context, image registry, and purges ephemeral RAG storage."""
+        self.context_manager.clear_history(clear_documents=True, clear_images=True)
+        self.rag_engine.shutdown()

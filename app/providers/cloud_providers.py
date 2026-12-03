@@ -15,6 +15,7 @@ from app.providers.base import (
     ModelCapabilities,
     ModelInfo,
     StreamChunk,
+    is_non_generative_category,
 )
 
 
@@ -30,6 +31,9 @@ class OpenAICompatibleProvider(BaseProvider):
     ):
         super().__init__(provider_id=provider_id, base_url=base_url, api_key=api_key)
         self.default_models = default_models or []
+        self._model_vision_cache: Dict[str, bool] = {
+            m.id: bool(m.capabilities.vision) for m in self.default_models
+        }
 
     def _get_headers(self) -> Dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -69,13 +73,47 @@ class OpenAICompatibleProvider(BaseProvider):
                     data = res.json()
                     for item in data.get("data", []):
                         mid = item.get("id", "")
-                        # Filter out audio/embedding/tts only models
+                        if not mid:
+                            continue
                         mid_lower = mid.lower()
-                        if any(x in mid_lower for x in ["embed", "embedding", "whisper", "tts", "dall-e", "moderation"]):
+
+                        raw_size = item.get("size")
+                        size_bytes = int(raw_size) if isinstance(raw_size, (int, float)) and raw_size > 0 else None
+                        raw_caps = item.get("capabilities") or []
+                        caps_set = {c.lower() for c in raw_caps if isinstance(c, str)}
+
+                        if caps_set:
+                            has_embedding = ("embedding" in caps_set) or ("embed" in mid_lower)
+                            has_thinking = "thinking" in caps_set
+                            has_completion = "completion" in caps_set
+                            has_vision = "vision" in caps_set
+                            has_tools = "tools" in caps_set
+                            has_audio = "audio" in caps_set
+                        else:
+                            # Filter out non-generative categories and cloud audio/image generation-only models
+                            if is_non_generative_category(mid) or any(
+                                x in mid_lower for x in ("whisper", "dall-e", "transcribe")
+                            ):
+                                continue
+                            has_embedding = False
+                            has_thinking = self._heuristic_thinking_check(mid)
+                            has_completion = True
+                            has_vision = any(x in mid_lower for x in ("vision", "4o", "4.1", "claude", "vl", "visual"))
+                            has_tools = True
+                            has_audio = False
+
+                        capabilities = ModelCapabilities(
+                            completion=has_completion,
+                            vision=has_vision,
+                            tools=has_tools,
+                            thinking=has_thinking,
+                            audio=has_audio,
+                            embedding=has_embedding,
+                        )
+                        if not capabilities.supports_generation:
                             continue
 
-                        has_vision = any(x in mid_lower for x in ["vision", "4o", "claude", "vl", "visual"])
-                        has_thinking = any(x in mid_lower for x in ["o1", "o3", "reasoner", "r1", "thinking"])
+                        self._model_vision_cache[mid] = has_vision
                         pricing = MODEL_PRICING.get(mid, {"input": 0.0, "output": 0.0})
 
                         models.append(
@@ -86,16 +124,12 @@ class OpenAICompatibleProvider(BaseProvider):
                                 family=self.provider_id,
                                 parameter_size="Cloud API",
                                 context_length=128000,
-                                capabilities=ModelCapabilities(
-                                    completion=True,
-                                    vision=has_vision,
-                                    tools=True,
-                                    thinking=has_thinking
-                                ),
+                                capabilities=capabilities,
                                 cost_per_1m_input=pricing.get("input", 0.0),
                                 cost_per_1m_output=pricing.get("output", 0.0),
                                 is_local=False,
-                                description=f"{self.provider_id.title()} Model"
+                                description=f"{self.provider_id.title()} Model",
+                                size_bytes=size_bytes,
                             )
                         )
         except Exception:
@@ -103,7 +137,7 @@ class OpenAICompatibleProvider(BaseProvider):
 
         # If live fetch returned nothing, fallback to predefined known models
         if not models and self.default_models:
-            return self.default_models
+            return [m for m in self.default_models if m.capabilities.supports_generation]
 
         return models
 
@@ -128,6 +162,16 @@ class OpenAICompatibleProvider(BaseProvider):
         except Exception as e:
             return False, f"Connection error: {str(e)}"
 
+    async def model_supports_vision(self, model_id: str) -> bool:
+        """Checks cached cloud model metadata, default catalog, or vision heuristics."""
+        if model_id in self._model_vision_cache:
+            return self._model_vision_cache[model_id]
+        for m in self.default_models:
+            if m.id == model_id:
+                self._model_vision_cache[model_id] = bool(m.capabilities.vision)
+                return self._model_vision_cache[model_id]
+        return self._heuristic_vision_check(model_id)
+
     async def generate_stream(
         self,
         messages: List[Message],
@@ -138,9 +182,14 @@ class OpenAICompatibleProvider(BaseProvider):
         """Streams OpenAI-compatible chat completions."""
         url = f"{self.base_url}/chat/completions"
 
+        has_images_in_payload = any(bool(m.images) for m in messages)
+        supports_vision = (
+            await self.model_supports_vision(model) if has_images_in_payload else False
+        )
+
         formatted_messages = []
         for m in messages:
-            if m.images:
+            if m.images and supports_vision:
                 # Vision multimodal format
                 content_parts: List[Dict[str, Any]] = [{"type": "text", "text": m.content}]
                 for img_b64 in m.images:

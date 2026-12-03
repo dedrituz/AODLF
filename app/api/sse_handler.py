@@ -1,7 +1,7 @@
 """
 Server-Sent Events (SSE) stream formatting protocol.
 Formats events according to backend specification:
-event: status | thought_delta | content_delta | metadata | suggestions | error
+event: status | warning | thought_delta | content_delta | metadata | error
 """
 
 import json

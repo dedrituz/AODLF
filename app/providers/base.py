@@ -2,9 +2,35 @@
 Base abstractions for LLM inference providers and models.
 """
 
+import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
+
+
+NON_GENERATIVE_CATEGORY_STEMS: Tuple[str, ...] = (
+    "embed",
+    "embedding",
+    "rerank",
+    "reward",
+    "decision",
+    "classifier",
+    "classify",
+    "discriminator",
+    "moderation",
+)
+NON_GENERATIVE_CATEGORY_TOKENS: Tuple[str, ...] = ("tts", "asr", "stt")
+
+
+def is_non_generative_category(identifier: str) -> bool:
+    """Returns True when a model identifier falls into a general non-generative category."""
+    lower = (identifier or "").lower()
+    if not lower:
+        return False
+    if any(stem in lower for stem in NON_GENERATIVE_CATEGORY_STEMS):
+        return True
+    tokens = {tok for tok in re.split(r"[^a-z0-9]+", lower) if tok}
+    return any(tok in tokens for tok in NON_GENERATIVE_CATEGORY_TOKENS)
 
 
 @dataclass
@@ -15,6 +41,19 @@ class ModelCapabilities:
     thinking: bool = False
     audio: bool = False
     embedding: bool = False
+
+    @property
+    def supports_generation(self) -> bool:
+        """
+        True when the model is generative and eligible for chat routing.
+        Thinking capability short-circuits the completion check; if both are
+        missing (or the model is an embedding model), returns False.
+        """
+        if self.embedding:
+            return False
+        if self.thinking:
+            return True
+        return bool(self.completion)
 
 
 @dataclass
@@ -31,10 +70,30 @@ class ModelInfo:
     cost_per_1m_output: float = 0.0
     is_local: bool = False
     description: str = ""
+    size_bytes: Optional[int] = None
+
+    @property
+    def size_gb(self) -> Optional[float]:
+        """Returns model disk/memory footprint in GiB if known."""
+        if self.size_bytes and self.size_bytes > 0:
+            return self.size_bytes / (1024 ** 3)
+        return None
+
+    @property
+    def size_display(self) -> str:
+        """Formats model footprint for human-readable CLI/API display."""
+        gb = self.size_gb
+        if gb is not None:
+            if gb >= 1.0:
+                return f"{gb:.1f} GB"
+            return f"{gb * 1024:.0f} MB"
+        return "Cloud" if not self.is_local else "N/A"
 
     @property
     def display_tag(self) -> str:
         tags = []
+        if self.capabilities.completion:
+            tags.append("Completion")
         if self.capabilities.vision:
             tags.append("Vision")
         if self.capabilities.thinking:
@@ -50,7 +109,7 @@ class ModelInfo:
 
 @dataclass
 class StreamChunk:
-    event_type: str  # "status", "thought_delta", "content_delta", "metadata", "error"
+    event_type: str  # "status", "warning", "thought_delta", "content_delta", "metadata", "error"
     content: str = ""
     metadata: Dict[str, Any] = field(default_factory=dict)
 
@@ -106,3 +165,41 @@ class BaseProvider(ABC):
         Warms up or verifies that the model is loaded and ready for inference.
         """
         pass
+
+    @staticmethod
+    def _heuristic_vision_check(model_id: str) -> bool:
+        """Fallback heuristic checking known text-only and vision model identifiers."""
+        mid = (model_id or "").lower()
+        text_only_markers = (
+            "deepseek-chat", "deepseek-reasoner", "o1-mini", "o3-mini",
+            "-t-", "llama-3.1", "llama-3.3", "mixtral", "qwen2.5-coder",
+        )
+        if any(marker in mid for marker in text_only_markers):
+            return False
+        vision_markers = (
+            "vision", "vis", "-vl", "vl:", "-v-", "gpt-4o", "gpt-4.1",
+            "claude-3", "claude-4", "llava", "pixtral", "moondream", "minicpm-v",
+        )
+        return any(marker in mid for marker in vision_markers)
+
+    @staticmethod
+    def _heuristic_thinking_check(model_id: str) -> bool:
+        """Fallback heuristic checking known thinking/reasoning model identifiers."""
+        mid = (model_id or "").lower()
+        if not mid:
+            return False
+        if any(marker in mid for marker in ("thinking", "reason", "reasoner")):
+            return True
+        tokens = {tok for tok in re.split(r"[^a-z0-9]+", mid) if tok}
+        return any(tok in tokens for tok in ("r1", "o1", "o3"))
+
+    async def model_supports_vision(self, model_id: str) -> bool:
+        """Verifies whether the specified model supports visual/image inputs."""
+        try:
+            models = await self.list_models()
+            for m in models:
+                if m.id == model_id:
+                    return bool(m.capabilities.vision)
+        except Exception:
+            pass
+        return self._heuristic_vision_check(model_id)

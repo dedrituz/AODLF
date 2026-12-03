@@ -1,5 +1,5 @@
 """
-Enhanced Tiered Complexity Router with Semantic Classification (v0.3.4).
+Enhanced Tiered Complexity Router with Semantic Classification (v0.3.5).
 Implements Heuristic (Tier 1), Semantic Classifier (Tier 2), and Context-Aware Re-classification.
 """
 
@@ -17,7 +17,7 @@ class RoutingDecision:
     reason: str
     is_multimodal: bool = False
     semantic_check_performed: bool = True
-    needs_more_context: bool = False  # New field for v0.3.4
+    needs_more_context: bool = False  # Context-aware re-classification flag
 
 class IntelligentRouter:
     """

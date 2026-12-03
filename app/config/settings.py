@@ -106,11 +106,30 @@ TIMEOUT_CLOUD_SECONDS = 30   # 30 seconds for cloud providers
 # Context & routing defaults
 DEFAULT_MAX_CONTEXT_TOKENS = 8192
 CONTEXT_COMPACT_THRESHOLD_RATIO = 0.70  # Compact when context hits 70% of limit
-TEXT_DENSITY_OCR_THRESHOLD = 0.15       # Text density ratio threshold (>30% -> OCR)
+WORKING_MEMORY_KEEP_MESSAGES = 6        # Keep last N verbatim messages during compaction
+TEXT_DENSITY_OCR_THRESHOLD = 0.15       # Text density ratio threshold (>15% -> OCR)
 DEFAULT_SYSTEM_PROMPT = "do not use markdown in your response."
+
+# RAG & Episodic Memory settings
+RAG_CHUNK_SIZE_TOKENS = 400             # ~1,600 chars per semantic chunk
+RAG_CHUNK_OVERLAP_TOKENS = 60           # ~240 chars overlap between adjacent chunks
+RAG_SMALL_DOC_TOKEN_THRESHOLD = 1200    # Docs <= threshold also injected inline on initial turn
+RAG_TOP_K_DOC_CHUNKS = 5
+RAG_TOP_K_EPISODIC = 3
+RAG_MIN_RELEVANCE_SCORE = 0.18
+
+CLASSROOM_MODE_SYSTEM_ADDENDUM = (
+    "[CLASSROOM MODE ACTIVE — STRICT RAG GROUNDING]\n"
+    "You MUST answer using ONLY the retrieved document/course context blocks provided in the conversation. "
+    "Cite your sources inline using [Source: <filename>, <page/section>] for every factual claim. "
+    "If the retrieved context does not contain enough information to answer the question, "
+    "explicitly state that the attached course materials do not cover that topic rather than guessing."
+)
 
 # Directory configurations
 DEFAULT_APP_DIR = Path(__file__).resolve().parent.parent.parent
 DEFAULT_ENV_PATH = DEFAULT_APP_DIR / ".env"
 DATA_DIR = DEFAULT_APP_DIR / "data"
 SESSIONS_DIR = DATA_DIR / "sessions"
+RAG_DB_PATH = DATA_DIR / "rag_store.db"
+RAG_EPHEMERAL_STORAGE = True

@@ -7,3 +7,4 @@ Mid-Semester Presentation/*
 .vscode/*
 **/__pycache__/
 **.pyc
+data/

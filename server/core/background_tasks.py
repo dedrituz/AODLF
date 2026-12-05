@@ -66,6 +66,27 @@ class BackgroundIntelligence:
         return fallback_suggestions
 
     @staticmethod
+    def _smart_title_case(text: str) -> str:
+        """Capitalizes word and hyphenated-segment initials without uppercasing apostrophe suffixes."""
+        def _cap_segment(seg: str) -> str:
+            if not seg:
+                return seg
+            if "'" in seg:
+                head, tail = seg.split("'", 1)
+                head_c = (head[0].upper() + head[1:]) if head and head.islower() else head
+                tail_c = tail.lower() if len(tail) <= 2 else tail
+                return f"{head_c}'{tail_c}"
+            if seg.islower():
+                return seg[0].upper() + seg[1:]
+            return seg
+
+        return " ".join(
+            "-".join(_cap_segment(part) for part in w.split("-"))
+            for w in text.split()
+            if w
+        )
+
+    @staticmethod
     async def generate_auto_title(
         provider: Optional[BaseProvider],
         model: str,
@@ -74,7 +95,7 @@ class BackgroundIntelligence:
         """
         Generates a concise 2-4 word title for a new chat session.
         """
-        default_title = " ".join(user_prompt.split()[:4]).title() or "New Chat"
+        default_title = BackgroundIntelligence._smart_title_case(" ".join(user_prompt.split()[:4])) or "New Chat"
 
         if not provider:
             return default_title
@@ -96,7 +117,7 @@ class BackgroundIntelligence:
             # Enforce 2-5 words
             words = clean_title.split()
             if 1 <= len(words) <= 6:
-                return " ".join(words).title()
+                return BackgroundIntelligence._smart_title_case(" ".join(words))
         except Exception:
             pass
 

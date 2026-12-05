@@ -6,6 +6,8 @@ Launches the FastAPI REST, SSE, and Web UI server bound to localhost/Tailscale b
 import argparse
 import os
 import sys
+import atexit
+import subprocess
 from pathlib import Path
 
 # Add project root to sys.path to enable imports
@@ -26,6 +28,24 @@ def main():
         default_port = int(os.getenv("AODLF_PORT", str(DEFAULT_SERVER_PORT)))
     except ValueError:
         default_port = DEFAULT_SERVER_PORT
+        
+    funnel_enabled = os.getenv("AODLF_FUNNEL_ENABLED", "false").lower() == "true"
+    if funnel_enabled:
+        try:
+            subprocess.run(["tailscale", "funnel", "-bg", str(default_port)], check=True)
+            print(f"[Tailscale] Funnel started in background on port {default_port}")
+        except subprocess.CalledProcessError as e:
+            print(f"[Tailscale] Warning: Failed to start funnel: {e}")
+
+    def cleanup_funnel():
+        if funnel_enabled:
+            try:
+                subprocess.run(["tailscale", "funnel", "--https=443", "off"], check=True)
+                print("[Tailscale] Funnel cleaned up (disabled).")
+            except subprocess.CalledProcessError as e:
+                print(f"[Tailscale] Warning: Failed to stop funnel during shutdown: {e}")
+
+    atexit.register(cleanup_funnel)
 
     parser = argparse.ArgumentParser(description="AODLF Server Entrypoint")
     parser.add_argument(

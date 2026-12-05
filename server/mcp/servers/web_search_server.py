@@ -3,6 +3,7 @@
 import asyncio
 import ipaddress
 import json
+import logging
 import re
 import socket
 from typing import Any, Dict, List, Optional
@@ -14,8 +15,12 @@ import httpx
 from mcp.server.mcpserver import MCPServer
 
 
+for _noisy_logger in ("ddgs", "primp", "httpx", "httpcore", "urllib3"):
+    logging.getLogger(_noisy_logger).setLevel(logging.CRITICAL)
+
 _WHITESPACE_RE = re.compile(r"\s+")
 _VALID_TIMELIMITS = {"d", "w", "m", "y"}
+_CASCADE_BACKENDS = ("yahoo", "duckduckgo", "bing", "startpage", "mojeek", "wikipedia")
 
 
 async def _validate_public_http_url(url: str) -> str:
@@ -74,13 +79,28 @@ async def _validate_public_http_url(url: str) -> str:
     return raw
 
 
+def _normalize_search_hits(raw_hits: List[Dict[str, Any]]) -> List[Dict[str, str]]:
+    results: List[Dict[str, str]] = []
+    for item in raw_hits:
+        if not isinstance(item, dict):
+            continue
+        item_url = str(item.get("href") or item.get("url") or "").strip()
+        if not (item_url.startswith("http://") or item_url.startswith("https://")):
+            continue
+        title = _WHITESPACE_RE.sub(" ", str(item.get("title") or "").strip()) or item_url
+        snippet = _WHITESPACE_RE.sub(" ", str(item.get("body") or item.get("snippet") or "").strip())
+        results.append({"title": title, "url": item_url, "snippet": snippet})
+    return results
+
+
 async def run_web_search(
     query: str,
     max_results: int = 5,
-    region: str = "wt-wt",
+    region: str = "us-en",
     timelimit: Optional[str] = None,
+    backend: str = "cascade",
 ) -> Dict[str, Any]:
-    """Searches the public web via DuckDuckGo (`ddgs`) and returns normalized results."""
+    """Searches the public web via `ddgs` with a fast fallback backend cascade and returns normalized results."""
     clean_query = (query or "").strip()
     if not clean_query:
         return {"ok": False, "query": "", "count": 0, "results": [], "error": "Search query cannot be empty."}
@@ -90,30 +110,48 @@ async def run_web_search(
     except (TypeError, ValueError):
         count = 5
 
-    clean_region = (region or "wt-wt").strip() or "wt-wt"
+    raw_region = (region or "").strip()
+    # ddgs v9 fails DNS on wt.wikipedia.org under wt-wt; default to us-en
+    clean_region = "us-en" if (not raw_region or raw_region.lower() == "wt-wt") else raw_region
     clean_tl = timelimit.strip().lower() if isinstance(timelimit, str) and timelimit.strip() else None
     if clean_tl not in _VALID_TIMELIMITS:
         clean_tl = None
 
-    def _exec_search() -> List[Dict[str, Any]]:
-        ddgs = DDGS()
-        return list(ddgs.text(clean_query, region=clean_region, timelimit=clean_tl, max_results=count) or [])
+    clean_backend = (backend or "cascade").strip().lower() or "cascade"
+    if clean_backend == "cascade":
+        backend_plan = list(_CASCADE_BACKENDS)
+    else:
+        backend_plan = [clean_backend] + ([b for b in ("yahoo", "duckduckgo") if b != clean_backend])
 
-    try:
-        raw_hits = await asyncio.to_thread(_exec_search)
-        results: List[Dict[str, str]] = []
-        for item in raw_hits:
-            if not isinstance(item, dict):
-                continue
-            item_url = str(item.get("href") or item.get("url") or "").strip()
-            if not (item_url.startswith("http://") or item_url.startswith("https://")):
-                continue
-            title = _WHITESPACE_RE.sub(" ", str(item.get("title") or "").strip()) or item_url
-            snippet = _WHITESPACE_RE.sub(" ", str(item.get("body") or item.get("snippet") or "").strip())
-            results.append({"title": title, "url": item_url, "snippet": snippet})
-        return {"ok": True, "query": clean_query, "count": len(results), "results": results}
-    except Exception as exc:
-        return {"ok": False, "query": clean_query, "count": 0, "results": [], "error": str(exc)}
+    def _exec_single_backend(bk: str) -> List[Dict[str, Any]]:
+        try:
+            ddgs = DDGS(timeout=7)
+        except TypeError:
+            ddgs = DDGS()
+        try:
+            return list(ddgs.text(clean_query, region=clean_region, timelimit=clean_tl, max_results=count, backend=bk) or [])
+        except TypeError:
+            # Support minimal unit-test mocks without a backend kwarg
+            return list(ddgs.text(clean_query, region=clean_region, timelimit=clean_tl, max_results=count) or [])
+
+    errors: List[str] = []
+    for bk in backend_plan:
+        try:
+            raw_hits = await asyncio.to_thread(_exec_single_backend, bk)
+            results = _normalize_search_hits(raw_hits)
+            if results:
+                return {
+                    "ok": True,
+                    "query": clean_query,
+                    "count": len(results),
+                    "backend_used": bk,
+                    "results": results,
+                }
+        except Exception as exc:
+            errors.append(f"{bk}: {str(exc)[:120]}")
+
+    err_summary = "; ".join(errors[:3]) if errors else "No web results returned from search backends."
+    return {"ok": False, "query": clean_query, "count": 0, "results": [], "error": err_summary}
 
 
 async def run_fetch_webpage(url: str, max_chars: int = 4000) -> Dict[str, Any]:
@@ -170,11 +208,18 @@ mcp_server = MCPServer(
 async def web_search(
     query: str,
     max_results: int = 5,
-    region: str = "wt-wt",
+    region: str = "us-en",
     timelimit: Optional[str] = None,
+    backend: str = "cascade",
 ) -> str:
     """Search the public web for up-to-date information and return matching titles, URLs, and snippets."""
-    payload = await run_web_search(query=query, max_results=max_results, region=region, timelimit=timelimit)
+    payload = await run_web_search(
+        query=query,
+        max_results=max_results,
+        region=region,
+        timelimit=timelimit,
+        backend=backend,
+    )
     return json.dumps(payload, ensure_ascii=False)
 
 

@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import sys
 import time
+import subprocess
 from typing import Optional
 
 from rich.console import Console
@@ -294,6 +295,54 @@ def cmd_unsuspend(db: Database, args: argparse.Namespace) -> int:
     console.print(f"[green]Unsuspended[/green] {user['email']}.")
     return 0
 
+def cmd_approve_user(db: Database, args: argparse.Namespace) -> int:
+    """Changes a user status from 'pending' to 'active'."""
+    user = db.get_user_by_email(args.email)
+    if not user:
+        console.print(f"[red]User '{args.email}' not found.[/red]")
+        return 1
+    if user["status"] != "pending":
+        console.print(f"[yellow]User '{args.email}' status is '{user['status']}', not 'pending'.[/yellow]")
+        return 0
+
+    updated = db.update_user(user["id"], status="active")
+    org = db.get_org_settings()
+    Notifier(db).notify_unsuspension(updated, org_name=org["org_name"])
+    _audit(
+        db,
+        action="root_ctl_approve_user",
+        target_type="user",
+        target_id=user["id"],
+        details={"email": user["email"], "new_status": "active"},
+    )
+    console.print(f"[green]Approved[/green] {updated['email']}. Status is now 'active'.")
+    return 0
+
+def cmd_approve_user(db: Database, args: argparse.Namespace) -> int:
+    """Changes a user status from 'pending' to 'active'."""
+    user = db.get_user_by_email(args.email)
+    if not user:
+        console.print(f"[red]User '{args.email}' not found.[/red]")
+        return 1
+    if user["status"] != "pending":
+        console.print(f"[yellow]User '{args.email}' status is '{user['status']}', not 'pending'.[/yellow]")
+        return 0
+
+    updated = db.update_user(user["id"], status="active")
+    org = db.get_org_settings()
+    # Notify the user they are now active (reuse unsuspension notification)
+    Notifier(db).notify_unsuspension(updated, org_name=org["org_name"])
+    _audit(
+        db,
+        action="root_ctl_approve_user",
+        target_type="user",
+        target_id=user["id"],
+        details={"email": user["email"], "new_status": "active"},
+    )
+    console.print(f"[green]Approved[/green] {updated['email']}. Status is now 'active'.")
+    return 0
+
+
 
 def cmd_delete_user(db: Database, args: argparse.Namespace) -> int:
     user = db.get_user_by_email(args.email)
@@ -529,6 +578,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_unsusp = sub.add_parser("unsuspend", help="Reactivate a suspended user account.")
     p_unsusp.add_argument("email", type=str)
+    p_appr = sub.add_parser("approve-user", help="Approve a pending user.")
+    p_appr.add_argument("email", type=str)
 
     p_del = sub.add_parser("delete-user", help="Delete a user account (preserves data by default).")
     p_del.add_argument("email", type=str)
@@ -550,8 +601,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_bak = sub.add_parser("backup-db", help="Create a safe SQLite backup snapshot.")
     p_bak.add_argument("--out", type=str, default=None)
 
+    p_funnel = sub.add_parser("funnel", help="Toggle Tailscale Funneling.")
+    p_funnel.add_argument("action", choices=["on", "off"], help="Action to perform (on/off).")
+
     return parser
 
+def cmd_funnel(db: Database, args: argparse.Namespace) -> int:
+    """Set the desired state for Tailscale Funneling in .env."""
+    env_mgr = EnvManager()
+    is_on = (args.action == "on")
+    
+    try:
+        # Just update the configuration; let the server handle execution on next start
+        env_mgr.set_funnel_enabled(is_on)
+        status = "[green]ON[/green]" if is_on else "[yellow]OFF[/yellow]"
+        console.print(f"Tailscale Funneling state set to [bold]{status}[/bold].")
+        console.print("Restart the server to apply changes.")
+        return 0
+    except Exception as e:
+        console.print(f"[red]Error updating funnel setting:[/red] {e}")
+        return 1
 
 def main(argv: Optional[list] = None) -> int:
     EnvManager().load_env()
@@ -560,36 +629,27 @@ def main(argv: Optional[list] = None) -> int:
     db = Database(db_path=Path(args.db_path) if args.db_path else None)
     try:
         cmd = args.command
-        if cmd == "init-org":
-            return cmd_init_org(db, args)
-        if cmd == "list-users":
-            return cmd_list_users(db, args)
-        if cmd == "create-admin":
-            return cmd_create_user(db, args, fixed_level=ACCESS_LEVEL_ADMIN)
-        if cmd == "create-user":
-            return cmd_create_user(db, args)
-        if cmd == "invite":
-            return cmd_invite(db, args)
-        if cmd == "set-level":
-            return cmd_set_level(db, args)
-        if cmd == "suspend":
-            return cmd_suspend(db, args)
-        if cmd == "unsuspend":
-            return cmd_unsuspend(db, args)
-        if cmd == "delete-user":
-            return cmd_delete_user(db, args)
-        if cmd == "cleanup-deleted-data":
-            return cmd_cleanup_deleted_data(db, args)
-        if cmd == "ping-models":
-            return cmd_ping_models(db, args)
-        if cmd == "audit-logs":
-            return cmd_audit_logs(db, args)
-        if cmd == "backup-db":
-            return cmd_backup_db(db, args)
+        if cmd == "init-org": return cmd_init_org(db, args)
+        if cmd == "list-users": return cmd_list_users(db, args)
+        if cmd == "create-admin": return cmd_create_user(db, args, fixed_level=ACCESS_LEVEL_ADMIN)
+        if cmd == "create-user": return cmd_create_user(db, args)
+        if cmd == "invite": return cmd_invite(db, args)
+        if cmd == "set-level": return cmd_set_level(db, args)
+        if cmd == "suspend": return cmd_suspend(db, args)
+        if cmd == "unsuspend": return cmd_unsuspend(db, args)
+        if cmd == "approve-user": return cmd_approve_user(db, args)
+        if cmd == "delete-user": return cmd_delete_user(db, args)
+        if cmd == "cleanup-deleted-data": return cmd_cleanup_deleted_data(db, args)
+        if cmd == "ping-models": return cmd_ping_models(db, args)
+        if cmd == "audit-logs": return cmd_audit_logs(db, args)
+        if cmd == "backup-db": return cmd_backup_db(db, args)
+        if cmd == "funnel": return cmd_funnel(db, args)
+    except Exception as e:
+        console.print(f"[red]Error executing {args.command}: {e}[/red]")
         return 1
     finally:
         db.close()
-
+    return 0
 
 if __name__ == "__main__":
     sys.exit(main())

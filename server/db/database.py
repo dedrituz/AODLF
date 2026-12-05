@@ -1,5 +1,5 @@
 """
-Persistent SQLite database for AODLF Server (v0.4.0).
+Persistent SQLite database for AODLF Server (v0.4.1).
 Stores organization settings, users (levels 0-3), invites, UI workspaces,
 persistent chats/messages, notifications, and append-only audit logs.
 """
@@ -7,11 +7,12 @@ persistent chats/messages, notifications, and append-only audit logs.
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import re
 import secrets
 import shutil
 import sqlite3
 import threading
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
 from server.config.settings import (
@@ -114,7 +115,7 @@ class Database:
                     display_name TEXT NOT NULL,
                     password_hash TEXT NOT NULL,
                     access_level INTEGER NOT NULL CHECK (access_level IN (0, 1, 2, 3)),
-                    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended', 'deleted')),
+                    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended', 'deleted', 'pending')),
                     suspended_reason TEXT,
                     suspended_at TEXT,
                     suspended_by TEXT,
@@ -188,6 +189,7 @@ class Database:
                     mode TEXT NOT NULL DEFAULT 'exploration' CHECK (mode IN ('exploration', 'classroom')),
                     provider_id TEXT NOT NULL DEFAULT 'ollama',
                     model_override TEXT,
+                    active_root_id TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -199,6 +201,9 @@ class Database:
                     role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
                     content TEXT NOT NULL,
                     metadata_json TEXT NOT NULL DEFAULT '{}',
+                    parent_message_id TEXT,
+                    branch_order INTEGER NOT NULL DEFAULT 1,
+                    active_child_id TEXT,
                     created_at TEXT NOT NULL
                 );
 
@@ -277,6 +282,24 @@ class Database:
                     PRIMARY KEY (chat_id, repository_id)
                 );
 
+                CREATE TABLE IF NOT EXISTS mcp_server_settings (
+                    server_id TEXT PRIMARY KEY,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    allowed_modes_json TEXT NOT NULL,
+                    max_tool_rounds INTEGER NOT NULL DEFAULT 4,
+                    config_json TEXT NOT NULL DEFAULT '{}',
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS mcp_tool_settings (
+                    server_id TEXT NOT NULL,
+                    tool_name TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    config_json TEXT NOT NULL DEFAULT '{}',
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (server_id, tool_name)
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
                 CREATE INDEX IF NOT EXISTS idx_invites_token ON invites(token);
                 CREATE INDEX IF NOT EXISTS idx_workspaces_owner ON workspaces(owner_id);
@@ -295,6 +318,48 @@ class Database:
             chat_cols = {r[1] for r in conn.execute("PRAGMA table_info(chats)").fetchall()}
             if "classroom_id" not in chat_cols:
                 conn.execute("ALTER TABLE chats ADD COLUMN classroom_id TEXT")
+            if "active_root_id" not in chat_cols:
+                conn.execute("ALTER TABLE chats ADD COLUMN active_root_id TEXT")
+            msg_cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+            if "parent_message_id" not in msg_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN parent_message_id TEXT")
+            if "branch_order" not in msg_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN branch_order INTEGER NOT NULL DEFAULT 1")
+            if "active_child_id" not in msg_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN active_child_id TEXT")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_messages_parent ON messages(chat_id, parent_message_id, branch_order)"
+            )
+
+            # Migrate legacy linear chats to tree pointers (idempotent)
+            legacy_chats = conn.execute(
+                """
+                SELECT c.id FROM chats c
+                WHERE c.active_root_id IS NULL
+                  AND EXISTS (SELECT 1 FROM messages m WHERE m.chat_id = c.id)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM messages m
+                      WHERE m.chat_id = c.id
+                        AND (m.parent_message_id IS NOT NULL OR m.active_child_id IS NOT NULL)
+                  )
+                """
+            ).fetchall()
+            for lc in legacy_chats:
+                mrows = conn.execute(
+                    "SELECT id FROM messages WHERE chat_id = ? ORDER BY turn_index ASC, created_at ASC, rowid ASC",
+                    (lc["id"],),
+                ).fetchall()
+                if not mrows:
+                    continue
+                conn.execute("UPDATE chats SET active_root_id = ? WHERE id = ?", (mrows[0]["id"], lc["id"]))
+                for idx, mrow in enumerate(mrows):
+                    pid = mrows[idx - 1]["id"] if idx > 0 else None
+                    cid = mrows[idx + 1]["id"] if idx + 1 < len(mrows) else None
+                    conn.execute(
+                        "UPDATE messages SET parent_message_id = ?, branch_order = 1, active_child_id = ? WHERE id = ?",
+                        (pid, cid, mrow["id"]),
+                    )
+
             att_cols = {r[1] for r in conn.execute("PRAGMA table_info(attachments)").fetchall()}
             if "visibility" not in att_cols:
                 conn.execute("ALTER TABLE attachments ADD COLUMN visibility TEXT NOT NULL DEFAULT 'visible'")
@@ -572,24 +637,25 @@ class Database:
         user_id: str,
         display_name: Optional[str] = None,
         access_level: Optional[int] = None,
-        bump_token: bool = False,
-    ) -> Optional[Dict[str, Any]]:
+        status: Optional[str] = None,
+        bump_token: bool = False) -> Optional[Dict[str, Any]]:
         with self._lock:
             user = self.get_user_by_id(user_id)
             if not user:
                 return None
             new_name = display_name.strip() if display_name is not None else user["display_name"]
             new_level = int(access_level) if access_level is not None else int(user["access_level"])
+            new_status = status if status is not None else user["status"]
             new_tv = int(user["token_version"]) + (1 if bump_token else 0)
             now = utc_now_iso()
             conn = self._connect()
             conn.execute(
                 """
                 UPDATE users
-                SET display_name = ?, access_level = ?, token_version = ?, updated_at = ?
+                SET display_name = ?, access_level = ?, status = COALESCE(?, status), token_version = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (new_name, new_level, new_tv, now, user_id),
+                (new_name, new_level, new_status, new_tv, now, user_id),
             )
             conn.commit()
             return self.get_user_by_id(user_id)
@@ -1278,6 +1344,84 @@ class Database:
 
     # --- Chats & Messages ---
 
+    def find_duplicate_chat_title(
+        self,
+        owner_id: str,
+        title: str,
+        exclude_chat_id: Optional[str] = None,
+    ) -> bool:
+        clean = (title or "").strip().lower()
+        if not clean:
+            return False
+        with self._lock:
+            conn = self._connect()
+            if exclude_chat_id:
+                row = conn.execute(
+                    "SELECT 1 FROM chats WHERE owner_id = ? AND LOWER(TRIM(title)) = ? AND id != ? LIMIT 1",
+                    (owner_id, clean, exclude_chat_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT 1 FROM chats WHERE owner_id = ? AND LOWER(TRIM(title)) = ? LIMIT 1",
+                    (owner_id, clean),
+                ).fetchone()
+            return row is not None
+
+    def resolve_unique_chat_title(
+        self,
+        owner_id: str,
+        base_title: str,
+        exclude_chat_id: Optional[str] = None,
+    ) -> str:
+        raw = (base_title or "").strip() or "New Conversation"
+        with self._lock:
+            conn = self._connect()
+            if exclude_chat_id:
+                rows = conn.execute(
+                    "SELECT title FROM chats WHERE owner_id = ? AND id != ?",
+                    (owner_id, exclude_chat_id),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT title FROM chats WHERE owner_id = ?",
+                    (owner_id,),
+                ).fetchall()
+            existing_lower = {
+                str(r["title"]).strip().lower()
+                for r in rows
+                if r["title"] is not None
+            }
+            if raw.lower() not in existing_lower:
+                return raw
+            stem = re.sub(r"\s+\(\d+\)$", "", raw).strip() or raw
+            n = 2
+            while True:
+                cand = f"{stem} ({n})"
+                if cand.lower() not in existing_lower:
+                    return cand
+                n += 1
+
+    def resolve_fork_title(self, owner_id: str, original_title: str) -> str:
+        raw = (original_title or "").strip() or "New Conversation"
+        stem = re.sub(r"\s+-\s+FORK(?:\s+\(\d+\))?$", "", raw, flags=re.IGNORECASE).strip() or raw
+        with self._lock:
+            conn = self._connect()
+            rows = conn.execute("SELECT title FROM chats WHERE owner_id = ?", (owner_id,)).fetchall()
+            existing_lower = {
+                str(r["title"]).strip().lower()
+                for r in rows
+                if r["title"] is not None
+            }
+            first_cand = f"{stem} - FORK"
+            if first_cand.lower() not in existing_lower:
+                return first_cand
+            n = 2
+            while True:
+                cand = f"{stem} - FORK ({n})"
+                if cand.lower() not in existing_lower:
+                    return cand
+                n += 1
+
     def create_chat(
         self,
         owner_id: str,
@@ -1287,12 +1431,15 @@ class Database:
         classroom_id: Optional[str] = None,
         provider_id: str = "ollama",
         model_override: Optional[str] = None,
+        auto_deduplicate: bool = True,
     ) -> Dict[str, Any]:
         cid = str(uuid.uuid4())
         now = utc_now_iso()
         clean_mode = "classroom" if classroom_id else (mode if mode in ("exploration", "classroom") else "exploration")
         clean_title = (title or "").strip() or "New Conversation"
         with self._lock:
+            if auto_deduplicate:
+                clean_title = self.resolve_unique_chat_title(owner_id, clean_title)
             conn = self._connect()
             if workspace_id:
                 ws = conn.execute(
@@ -1347,13 +1494,22 @@ class Database:
         workspace_id: Any = _UNSET,
         provider_id: Any = _UNSET,
         model_override: Any = _UNSET,
+        auto_deduplicate: bool = False,
     ) -> Optional[Dict[str, Any]]:
         with self._lock:
             chat = self.get_chat(chat_id)
             if not chat or chat["owner_id"] != owner_id:
                 return None
 
-            new_title = chat["title"] if title is _UNSET else ((title or "").strip() or chat["title"])
+            if title is _UNSET:
+                new_title = chat["title"]
+            else:
+                candidate = (title or "").strip() or chat["title"]
+                new_title = (
+                    self.resolve_unique_chat_title(owner_id, candidate, exclude_chat_id=chat_id)
+                    if auto_deduplicate
+                    else candidate
+                )
             new_mode = chat["mode"] if mode is _UNSET else (mode if mode in ("exploration", "classroom") else chat["mode"])
             if workspace_id is _UNSET:
                 new_ws = chat["workspace_id"]
@@ -1772,6 +1928,23 @@ class Database:
                 return True
             return False
 
+    @staticmethod
+    def _decode_message_row(row: Optional[sqlite3.Row]) -> Optional[Dict[str, Any]]:
+        if row is None:
+            return None
+        d = _row_to_dict(row) or {}
+        try:
+            d["metadata"] = json.loads(d.pop("metadata_json", "{}") or "{}")
+        except Exception:
+            d["metadata"] = {}
+        return d
+
+    def get_message(self, message_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            row = conn.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
+            return self._decode_message_row(row)
+
     def add_message(
         self,
         chat_id: str,
@@ -1779,42 +1952,551 @@ class Database:
         role: str,
         content: str,
         metadata: Optional[Dict[str, Any]] = None,
+        parent_message_id: Any = _UNSET,
     ) -> Dict[str, Any]:
         mid = str(uuid.uuid4())
         now = utc_now_iso()
         with self._lock:
             conn = self._connect()
+            if parent_message_id is _UNSET:
+                active = self.list_active_messages(chat_id)
+                resolved_parent: Optional[str] = active[-1]["id"] if active else None
+            else:
+                resolved_parent = parent_message_id
+
+            if resolved_parent is None:
+                row = conn.execute(
+                    "SELECT COALESCE(MAX(branch_order), 0) AS m FROM messages WHERE chat_id = ? AND parent_message_id IS NULL",
+                    (chat_id,),
+                ).fetchone()
+            else:
+                parent_row = conn.execute(
+                    "SELECT id FROM messages WHERE id = ? AND chat_id = ?",
+                    (resolved_parent, chat_id),
+                ).fetchone()
+                if parent_row is None:
+                    raise ValueError("Parent message not found in this chat.")
+                row = conn.execute(
+                    "SELECT COALESCE(MAX(branch_order), 0) AS m FROM messages WHERE chat_id = ? AND parent_message_id = ?",
+                    (chat_id, resolved_parent),
+                ).fetchone()
+            branch_order = int(row["m"]) + 1 if row else 1
+
             conn.execute(
                 """
-                INSERT INTO messages (id, chat_id, turn_index, role, content, metadata_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO messages (
+                    id, chat_id, turn_index, role, content, metadata_json,
+                    parent_message_id, branch_order, active_child_id, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
                 """,
-                (mid, chat_id, int(turn_index), role, content, json.dumps(metadata or {}), now),
+                (mid, chat_id, int(turn_index), role, content, json.dumps(metadata or {}), resolved_parent, branch_order, now),
             )
-            conn.execute(
-                "UPDATE chats SET updated_at = ? WHERE id = ?",
-                (now, chat_id),
-            )
+            if resolved_parent is None:
+                conn.execute(
+                    "UPDATE chats SET active_root_id = ?, updated_at = ? WHERE id = ?",
+                    (mid, now, chat_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE messages SET active_child_id = ? WHERE id = ? AND chat_id = ?",
+                    (mid, resolved_parent, chat_id),
+                )
+                conn.execute(
+                    "UPDATE chats SET updated_at = ? WHERE id = ?",
+                    (now, chat_id),
+                )
             conn.commit()
-            row = conn.execute("SELECT * FROM messages WHERE id = ?", (mid,)).fetchone()
-            d = _row_to_dict(row) or {}
-            d["metadata"] = json.loads(d.pop("metadata_json", "{}") or "{}")
-            return d
+            return self.get_message(mid) or {}
+
+    def _load_chat_tree(self, chat_id: str) -> Tuple[Optional[str], Dict[str, Dict[str, Any]], Dict[Optional[str], List[Dict[str, Any]]]]:
+        conn = self._connect()
+        chat_row = conn.execute("SELECT active_root_id FROM chats WHERE id = ?", (chat_id,)).fetchone()
+        active_root_id = chat_row["active_root_id"] if chat_row else None
+        rows = conn.execute(
+            "SELECT * FROM messages WHERE chat_id = ? ORDER BY branch_order ASC, created_at ASC, rowid ASC",
+            (chat_id,),
+        ).fetchall()
+        by_id: Dict[str, Dict[str, Any]] = {}
+        children_map: Dict[Optional[str], List[Dict[str, Any]]] = {}
+        for r in rows:
+            d = self._decode_message_row(r)
+            assert d is not None
+            by_id[d["id"]] = d
+            pid = d.get("parent_message_id")
+            children_map.setdefault(pid, []).append(d)
+        return active_root_id, by_id, children_map
+
+    def list_active_messages(self, chat_id: str) -> List[Dict[str, Any]]:
+        with self._lock:
+            active_root_id, by_id, children_map = self._load_chat_tree(chat_id)
+            if not by_id:
+                return []
+
+            desc_cache: Dict[str, int] = {}
+
+            def _count_desc(nid: str, visiting: set) -> int:
+                if nid in desc_cache:
+                    return desc_cache[nid]
+                if nid in visiting:
+                    return 0
+                visiting.add(nid)
+                total = 0
+                for ch in children_map.get(nid, []):
+                    total += 1 + _count_desc(ch["id"], visiting)
+                visiting.remove(nid)
+                desc_cache[nid] = total
+                return total
+
+            for nid in list(by_id.keys()):
+                _count_desc(nid, set())
+
+            roots = children_map.get(None, [])
+            if not roots:
+                return []
+
+            root_ids = {r["id"] for r in roots}
+            cur_id: Optional[str] = active_root_id if active_root_id in root_ids else roots[-1]["id"]
+            out: List[Dict[str, Any]] = []
+            visited = set()
+
+            while cur_id and cur_id in by_id and cur_id not in visited:
+                visited.add(cur_id)
+                node = dict(by_id[cur_id])
+                pid = node.get("parent_message_id")
+                siblings = children_map.get(pid, [node])
+                sib_idx = next((i for i, s in enumerate(siblings) if s["id"] == cur_id), 0)
+                node["branch_index"] = sib_idx + 1
+                node["branch_count"] = len(siblings)
+                node["prev_sibling_id"] = siblings[sib_idx - 1]["id"] if sib_idx > 0 else None
+                node["next_sibling_id"] = siblings[sib_idx + 1]["id"] if sib_idx + 1 < len(siblings) else None
+                node["descendant_count"] = desc_cache.get(cur_id, 0)
+                out.append(node)
+
+                kids = children_map.get(cur_id, [])
+                if not kids:
+                    break
+                kid_ids = {k["id"] for k in kids}
+                next_id = node.get("active_child_id")
+                cur_id = next_id if next_id in kid_ids else kids[-1]["id"]
+
+            return out
 
     def list_messages(self, chat_id: str) -> List[Dict[str, Any]]:
+        return self.list_active_messages(chat_id)
+
+    def get_ancestor_path(self, chat_id: str, message_id: str) -> List[Dict[str, Any]]:
+        with self._lock:
+            _, by_id, _ = self._load_chat_tree(chat_id)
+            if message_id not in by_id:
+                raise ValueError("Target message not found in this chat.")
+            chain: List[Dict[str, Any]] = []
+            cur_id: Optional[str] = message_id
+            seen = set()
+            while cur_id and cur_id in by_id and cur_id not in seen:
+                seen.add(cur_id)
+                node = dict(by_id[cur_id])
+                chain.append(node)
+                cur_id = node.get("parent_message_id")
+            chain.reverse()
+            return chain
+
+    def select_branch(self, chat_id: str, owner_id: str, target_message_id: str) -> List[Dict[str, Any]]:
+        with self._lock:
+            chat = self.get_chat(chat_id)
+            if not chat or chat["owner_id"] != owner_id:
+                raise ValueError("Chat not found or access denied.")
+            chain = self.get_ancestor_path(chat_id, target_message_id)
+            conn = self._connect()
+            conn.execute("UPDATE chats SET active_root_id = ? WHERE id = ?", (chain[0]["id"], chat_id))
+            for i in range(len(chain) - 1):
+                conn.execute(
+                    "UPDATE messages SET active_child_id = ? WHERE id = ? AND chat_id = ?",
+                    (chain[i + 1]["id"], chain[i]["id"], chat_id),
+                )
+            conn.commit()
+            return self.list_active_messages(chat_id)
+
+    def delete_message_subtree(self, chat_id: str, owner_id: str, message_id: str) -> Dict[str, Any]:
+        with self._lock:
+            chat = self.get_chat(chat_id)
+            if not chat or chat["owner_id"] != owner_id:
+                raise ValueError("Chat not found or access denied.")
+            _, by_id, children_map = self._load_chat_tree(chat_id)
+            if message_id not in by_id:
+                raise ValueError("Message not found in this chat.")
+
+            target = by_id[message_id]
+            parent_id = target.get("parent_message_id")
+            old_siblings = children_map.get(parent_id, [])
+            old_idx = next((i for i, s in enumerate(old_siblings) if s["id"] == message_id), 0)
+            rem_siblings = [s for s in old_siblings if s["id"] != message_id]
+            if rem_siblings:
+                new_active_sib: Optional[str] = rem_siblings[old_idx - 1]["id"] if old_idx > 0 else rem_siblings[0]["id"]
+            else:
+                new_active_sib = None
+
+            to_delete: List[str] = []
+            stack = [message_id]
+            seen = set()
+            while stack:
+                nid = stack.pop()
+                if nid in seen:
+                    continue
+                seen.add(nid)
+                to_delete.append(nid)
+                for ch in children_map.get(nid, []):
+                    stack.append(ch["id"])
+
+            conn = self._connect()
+            placeholders = ",".join("?" for _ in to_delete)
+            conn.execute(
+                f"DELETE FROM messages WHERE chat_id = ? AND id IN ({placeholders})",
+                (chat_id, *to_delete),
+            )
+            for idx, sib in enumerate(rem_siblings, start=1):
+                conn.execute(
+                    "UPDATE messages SET branch_order = ? WHERE id = ? AND chat_id = ?",
+                    (idx, sib["id"], chat_id),
+                )
+            now = utc_now_iso()
+            if parent_id is None:
+                conn.execute(
+                    "UPDATE chats SET active_root_id = ?, updated_at = ? WHERE id = ?",
+                    (new_active_sib, now, chat_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE messages SET active_child_id = ? WHERE id = ? AND chat_id = ?",
+                    (new_active_sib, parent_id, chat_id),
+                )
+                conn.execute("UPDATE chats SET updated_at = ? WHERE id = ?", (now, chat_id))
+            conn.commit()
+            return {"deleted_count": len(to_delete), "messages": self.list_active_messages(chat_id)}
+
+    def _clone_chat_resources(self, source_chat_id: str, new_chat_id: str, owner_id: str) -> Dict[str, str]:
+        """Copies linked repositories, chat-level attachment files, and chat-local RAG DB to a new chat."""
+        conn = self._connect()
+        now = utc_now_iso()
+
+        # 1. Linked repositories
+        repo_rows = conn.execute(
+            "SELECT repository_id FROM chat_repositories WHERE chat_id = ?",
+            (source_chat_id,),
+        ).fetchall()
+        for rr in repo_rows:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO chat_repositories (chat_id, repository_id, linked_by, linked_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (new_chat_id, rr["repository_id"], owner_id, now),
+            )
+
+        # 2. Chat-scoped attachments (independent copies on disk)
+        att_id_map: Dict[str, str] = {}
+        atts = self.list_attachments(scope_type="chat", scope_id=source_chat_id)
+        for att in atts:
+            new_aid = str(uuid.uuid4())
+            src_path = Path(att["stored_path"])
+            dest_path_str = att["stored_path"]
+            if src_path.exists() and src_path.is_file():
+                dest_dir = self.uploads_dir / "chats" / new_chat_id
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(att["original_filename"]).name).strip("._") or "file"
+                dest_path = (dest_dir / f"{uuid.uuid4().hex[:12]}_{safe_name}").resolve()
+                shutil.copy2(src_path, dest_path)
+                dest_path_str = str(dest_path)
+            conn.execute(
+                """
+                INSERT INTO attachments (
+                    id, owner_id, scope_type, scope_id, original_filename,
+                    stored_path, content_type, size_bytes, is_image, rag_indexed,
+                    rag_doc_id, visibility, created_at
+                ) VALUES (?, ?, 'chat', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_aid,
+                    owner_id,
+                    new_chat_id,
+                    att["original_filename"],
+                    dest_path_str,
+                    att.get("content_type"),
+                    int(att.get("size_bytes") or 0),
+                    int(bool(att.get("is_image"))),
+                    int(bool(att.get("rag_indexed"))),
+                    att.get("rag_doc_id"),
+                    att.get("visibility") or "visible",
+                    now,
+                ),
+            )
+            att_id_map[att["id"]] = new_aid
+
+        # 3. Chat-local SQLite RAG database copy
+        src_rag = self.chat_rag_dir / f"{source_chat_id}.db"
+        if src_rag.exists():
+            dst_rag = self.chat_rag_dir / f"{new_chat_id}.db"
+            dst_rag.parent.mkdir(parents=True, exist_ok=True)
+            src_c = sqlite3.connect(str(src_rag))
+            dst_c = sqlite3.connect(str(dst_rag))
+            try:
+                src_c.backup(dst_c)
+            finally:
+                dst_c.close()
+                src_c.close()
+
+        conn.commit()
+        return att_id_map
+
+    def fork_chat(self, source_chat_id: str, owner_id: str, target_message_id: str) -> Dict[str, Any]:
+        with self._lock:
+            src_chat = self.get_chat(source_chat_id)
+            if not src_chat or src_chat["owner_id"] != owner_id:
+                raise ValueError("Source chat not found or access denied.")
+            ancestors = self.get_ancestor_path(source_chat_id, target_message_id)
+            fork_title = self.resolve_fork_title(owner_id, src_chat["title"])
+
+            new_chat = self.create_chat(
+                owner_id=owner_id,
+                title=fork_title,
+                mode=src_chat["mode"],
+                workspace_id=src_chat.get("workspace_id"),
+                classroom_id=src_chat.get("classroom_id"),
+                provider_id=src_chat.get("provider_id") or "ollama",
+                model_override=src_chat.get("model_override"),
+                auto_deduplicate=False,
+            )
+            new_cid = new_chat["id"]
+            att_map = self._clone_chat_resources(source_chat_id, new_cid, owner_id)
+
+            conn = self._connect()
+            prev_new_id: Optional[str] = None
+            new_ids: List[str] = []
+            for m in ancestors:
+                new_mid = str(uuid.uuid4())
+                new_ids.append(new_mid)
+                meta = dict(m.get("metadata") or {})
+                if meta.get("attachment_id") in att_map:
+                    meta["attachment_id"] = att_map[meta["attachment_id"]]
+                conn.execute(
+                    """
+                    INSERT INTO messages (
+                        id, chat_id, turn_index, role, content, metadata_json,
+                        parent_message_id, branch_order, active_child_id, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, NULL, ?)
+                    """,
+                    (
+                        new_mid,
+                        new_cid,
+                        int(m.get("turn_index") or 1),
+                        m["role"],
+                        m["content"],
+                        json.dumps(meta),
+                        prev_new_id,
+                        m.get("created_at") or utc_now_iso(),
+                    ),
+                )
+                if prev_new_id is not None:
+                    conn.execute(
+                        "UPDATE messages SET active_child_id = ? WHERE id = ?",
+                        (new_mid, prev_new_id),
+                    )
+                prev_new_id = new_mid
+
+            if new_ids:
+                conn.execute(
+                    "UPDATE chats SET active_root_id = ?, updated_at = ? WHERE id = ?",
+                    (new_ids[0], utc_now_iso(), new_cid),
+                )
+            conn.commit()
+            return {**(self.get_chat(new_cid) or new_chat), "messages": self.list_active_messages(new_cid)}
+
+    def duplicate_chat(self, source_chat_id: str, owner_id: str) -> Dict[str, Any]:
+        with self._lock:
+            src_chat = self.get_chat(source_chat_id)
+            if not src_chat or src_chat["owner_id"] != owner_id:
+                raise ValueError("Source chat not found or access denied.")
+            dup_title = self.resolve_unique_chat_title(owner_id, src_chat["title"])
+
+            new_chat = self.create_chat(
+                owner_id=owner_id,
+                title=dup_title,
+                mode=src_chat["mode"],
+                workspace_id=src_chat.get("workspace_id"),
+                classroom_id=src_chat.get("classroom_id"),
+                provider_id=src_chat.get("provider_id") or "ollama",
+                model_override=src_chat.get("model_override"),
+                auto_deduplicate=False,
+            )
+            new_cid = new_chat["id"]
+            att_map = self._clone_chat_resources(source_chat_id, new_cid, owner_id)
+
+            active_root_id, by_id, _ = self._load_chat_tree(source_chat_id)
+            conn = self._connect()
+            all_rows = conn.execute(
+                "SELECT * FROM messages WHERE chat_id = ? ORDER BY turn_index ASC, branch_order ASC, created_at ASC, rowid ASC",
+                (source_chat_id,),
+            ).fetchall()
+            old_msgs = [self._decode_message_row(r) for r in all_rows if r is not None]
+            id_map: Dict[str, str] = {m["id"]: str(uuid.uuid4()) for m in old_msgs if m is not None}
+
+            for m in old_msgs:
+                if not m:
+                    continue
+                new_mid = id_map[m["id"]]
+                new_parent = id_map.get(m.get("parent_message_id")) if m.get("parent_message_id") else None
+                new_active_child = id_map.get(m.get("active_child_id")) if m.get("active_child_id") else None
+                meta = dict(m.get("metadata") or {})
+                if meta.get("attachment_id") in att_map:
+                    meta["attachment_id"] = att_map[meta["attachment_id"]]
+                conn.execute(
+                    """
+                    INSERT INTO messages (
+                        id, chat_id, turn_index, role, content, metadata_json,
+                        parent_message_id, branch_order, active_child_id, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_mid,
+                        new_cid,
+                        int(m.get("turn_index") or 1),
+                        m["role"],
+                        m["content"],
+                        json.dumps(meta),
+                        new_parent,
+                        int(m.get("branch_order") or 1),
+                        new_active_child,
+                        m.get("created_at") or utc_now_iso(),
+                    ),
+                )
+
+            new_root = id_map.get(active_root_id) if active_root_id else None
+            conn.execute(
+                "UPDATE chats SET active_root_id = ?, updated_at = ? WHERE id = ?",
+                (new_root, utc_now_iso(), new_cid),
+            )
+            conn.commit()
+            return {**(self.get_chat(new_cid) or new_chat), "messages": self.list_active_messages(new_cid)}
+
+    # --- Admin MCP Server & Per-Tool Settings ---
+
+    @staticmethod
+    def _decode_mcp_server_row(row: Optional[sqlite3.Row]) -> Optional[Dict[str, Any]]:
+        if row is None:
+            return None
+        d = _row_to_dict(row) or {}
+        try:
+            d["allowed_modes"] = json.loads(d.pop("allowed_modes_json", "[]") or "[]")
+        except Exception:
+            d["allowed_modes"] = []
+        try:
+            d["config"] = json.loads(d.pop("config_json", "{}") or "{}")
+        except Exception:
+            d["config"] = {}
+        d["enabled"] = bool(d.get("enabled"))
+        return d
+
+    @staticmethod
+    def _decode_mcp_tool_row(row: Optional[sqlite3.Row]) -> Optional[Dict[str, Any]]:
+        if row is None:
+            return None
+        d = _row_to_dict(row) or {}
+        try:
+            d["config"] = json.loads(d.pop("config_json", "{}") or "{}")
+        except Exception:
+            d["config"] = {}
+        d["enabled"] = bool(d.get("enabled"))
+        return d
+
+    def get_mcp_server_setting(self, server_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._connect().execute(
+                "SELECT * FROM mcp_server_settings WHERE server_id = ?",
+                (server_id,),
+            ).fetchone()
+            return self._decode_mcp_server_row(row)
+
+    def list_mcp_server_settings(self) -> Dict[str, Dict[str, Any]]:
+        with self._lock:
+            rows = self._connect().execute("SELECT * FROM mcp_server_settings").fetchall()
+            out: Dict[str, Dict[str, Any]] = {}
+            for r in rows:
+                d = self._decode_mcp_server_row(r)
+                if d:
+                    out[d["server_id"]] = d
+            return out
+
+    def upsert_mcp_server_setting(
+        self,
+        server_id: str,
+        enabled: bool,
+        allowed_modes: List[str],
+        max_tool_rounds: int,
+        config: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        now = utc_now_iso()
+        clean_modes = [m for m in allowed_modes if m in ("research", "exploration", "classroom")]
+        rounds = max(1, min(int(max_tool_rounds), 8))
         with self._lock:
             conn = self._connect()
-            rows = conn.execute(
-                "SELECT * FROM messages WHERE chat_id = ? ORDER BY turn_index ASC, created_at ASC",
-                (chat_id,),
-            ).fetchall()
-            out: List[Dict[str, Any]] = []
+            conn.execute(
+                """
+                INSERT INTO mcp_server_settings (
+                    server_id, enabled, allowed_modes_json, max_tool_rounds, config_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(server_id) DO UPDATE SET
+                    enabled = excluded.enabled,
+                    allowed_modes_json = excluded.allowed_modes_json,
+                    max_tool_rounds = excluded.max_tool_rounds,
+                    config_json = excluded.config_json,
+                    updated_at = excluded.updated_at
+                """,
+                (server_id, 1 if enabled else 0, json.dumps(clean_modes), rounds, json.dumps(config or {}), now),
+            )
+            conn.commit()
+            return self.get_mcp_server_setting(server_id)  # type: ignore[return-value]
+
+    def get_mcp_tool_setting(self, server_id: str, tool_name: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._connect().execute(
+                "SELECT * FROM mcp_tool_settings WHERE server_id = ? AND tool_name = ?",
+                (server_id, tool_name),
+            ).fetchone()
+            return self._decode_mcp_tool_row(row)
+
+    def list_mcp_tool_settings(self, server_id: Optional[str] = None) -> Dict[Tuple[str, str], Dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            if server_id:
+                rows = conn.execute("SELECT * FROM mcp_tool_settings WHERE server_id = ?", (server_id,)).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM mcp_tool_settings").fetchall()
+            out: Dict[Tuple[str, str], Dict[str, Any]] = {}
             for r in rows:
-                d = _row_to_dict(r)
-                assert d is not None
-                try:
-                    d["metadata"] = json.loads(d.pop("metadata_json", "{}") or "{}")
-                except Exception:
-                    d["metadata"] = {}
-                out.append(d)
+                d = self._decode_mcp_tool_row(r)
+                if d:
+                    out[(d["server_id"], d["tool_name"])] = d
             return out
+
+    def upsert_mcp_tool_setting(
+        self,
+        server_id: str,
+        tool_name: str,
+        enabled: bool,
+        config: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        now = utc_now_iso()
+        with self._lock:
+            conn = self._connect()
+            conn.execute(
+                """
+                INSERT INTO mcp_tool_settings (server_id, tool_name, enabled, config_json, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(server_id, tool_name) DO UPDATE SET
+                    enabled = excluded.enabled,
+                    config_json = excluded.config_json,
+                    updated_at = excluded.updated_at
+                """,
+                (server_id, tool_name, 1 if enabled else 0, json.dumps(config or {}), now),
+            )
+            conn.commit()
+            return self.get_mcp_tool_setting(server_id, tool_name)  # type: ignore[return-value]

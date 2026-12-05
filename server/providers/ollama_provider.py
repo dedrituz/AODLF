@@ -6,6 +6,7 @@ import asyncio
 import json
 import time
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 import httpx
 
 from server.config.settings import TIMEOUT_LOCAL_SECONDS
@@ -25,12 +26,18 @@ class OllamaProvider(BaseProvider):
     def __init__(self, base_url: str = "http://localhost:11434", api_key: Optional[str] = None):
         super().__init__(provider_id="ollama", base_url=base_url, api_key=api_key)
         self._model_vision_cache: Dict[str, bool] = {}
+        self._model_tools_cache: Dict[str, bool] = {}
+
+    def _async_client(self, timeout: float) -> httpx.AsyncClient:
+        host = (urlparse(self.base_url).hostname or "").strip().lower()
+        is_loopback = host in ("localhost", "127.0.0.1", "::1")
+        return httpx.AsyncClient(timeout=timeout, trust_env=not is_loopback)
 
     async def test_connection(self) -> Tuple[bool, str]:
         """Tests connectivity by querying the Ollama /api/version or /api/tags endpoint."""
         url = f"{self.base_url}/api/tags"
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
+            async with self._async_client(5.0) as client:
                 res = await client.get(url)
                 if res.status_code == 200:
                     data = res.json()
@@ -53,7 +60,7 @@ class OllamaProvider(BaseProvider):
         url = f"{self.base_url}/api/tags"
         models: List[ModelInfo] = []
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with self._async_client(10.0) as client:
                 res = await client.get(url)
                 if res.status_code != 200:
                     return []
@@ -113,6 +120,7 @@ class OllamaProvider(BaseProvider):
                         continue
 
                     self._model_vision_cache[name] = has_vision
+                    self._model_tools_cache[name] = has_tools
 
                     param_size = details.get("parameter_size", "Unknown")
                     if param_size == "Unknown" and ":" in name:
@@ -161,7 +169,7 @@ class OllamaProvider(BaseProvider):
         }
         start_time = time.time()
         try:
-            async with httpx.AsyncClient(timeout=float(timeout_seconds)) as client:
+            async with self._async_client(float(timeout_seconds)) as client:
                 res = await client.post(url, json=payload)
                 elapsed = time.time() - start_time
                 if res.status_code == 200:
@@ -179,7 +187,7 @@ class OllamaProvider(BaseProvider):
 
         url = f"{self.base_url}/api/show"
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
+            async with self._async_client(5.0) as client:
                 res = await client.post(url, json={"name": model_id})
                 if res.status_code == 200:
                     data = res.json()
@@ -195,15 +203,35 @@ class OllamaProvider(BaseProvider):
 
         return self._heuristic_vision_check(model_id)
 
+    async def model_supports_tools(self, model_id: str) -> bool:
+        """Checks cached Ollama capabilities or /api/show metadata for native tool support."""
+        if model_id in self._model_tools_cache:
+            return self._model_tools_cache[model_id]
+
+        url = f"{self.base_url}/api/show"
+        try:
+            async with self._async_client(5.0) as client:
+                res = await client.post(url, json={"name": model_id})
+                if res.status_code == 200:
+                    data = res.json()
+                    caps = {c.lower() for c in (data.get("capabilities") or []) if isinstance(c, str)}
+                    supports = "tools" in caps if caps else False
+                    self._model_tools_cache[model_id] = supports
+                    return supports
+        except Exception:
+            pass
+        return False
+
     async def generate_stream(
         self,
         messages: List[Message],
         model: str,
         temperature: float = 0.7,
-        max_tokens: Optional[int] = None
+        max_tokens: Optional[int] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
     ) -> AsyncIterator[StreamChunk]:
         """
-        Streams completions from Ollama with real-time thought_delta and content_delta events.
+        Streams completions from Ollama with thought_delta, content_delta, and tool_call events.
         """
         url = f"{self.base_url}/api/chat"
 
@@ -211,33 +239,58 @@ class OllamaProvider(BaseProvider):
         supports_vision = (
             await self.model_supports_vision(model) if has_images_in_payload else False
         )
+        use_tools = bool(tools) and (await self.model_supports_tools(model))
 
         formatted_messages = []
         for m in messages:
-            msg_dict: Dict[str, Any] = {"role": m.role, "content": m.content}
-            if m.images and supports_vision:
-                msg_dict["images"] = m.images
-            formatted_messages.append(msg_dict)
+            if m.role == "tool":
+                formatted_messages.append({
+                    "role": "tool",
+                    "content": m.content,
+                    "tool_name": m.name or "",
+                })
+            elif m.role == "assistant" and m.tool_calls:
+                formatted_messages.append({
+                    "role": "assistant",
+                    "content": m.content or "",
+                    "tool_calls": [
+                        {
+                            "function": {
+                                "name": tc.get("name", ""),
+                                "arguments": tc.get("arguments") if isinstance(tc.get("arguments"), dict) else {},
+                            }
+                        }
+                        for tc in m.tool_calls
+                    ],
+                })
+            else:
+                msg_dict: Dict[str, Any] = {"role": m.role, "content": m.content}
+                if m.images and supports_vision:
+                    msg_dict["images"] = m.images
+                formatted_messages.append(msg_dict)
 
         options: Dict[str, Any] = {"temperature": temperature}
         if max_tokens:
             options["num_predict"] = max_tokens
 
-        payload = {
+        payload: Dict[str, Any] = {
             "model": model,
             "messages": formatted_messages,
             "stream": True,
             "options": options
         }
+        if use_tools and tools:
+            payload["tools"] = tools
 
         yield StreamChunk(event_type="status", content=f"Connecting to model '{model}'...")
 
         start_time = time.time()
         total_eval_tokens = 0
         in_thinking_tag = False
+        collected_tool_calls: List[Dict[str, Any]] = []
 
         try:
-            async with httpx.AsyncClient(timeout=120.0) as client:
+            async with self._async_client(120.0) as client:
                 async with client.stream("POST", url, json=payload) as response:
                     if response.status_code != 200:
                         err_text = await response.aread()
@@ -255,8 +308,31 @@ class OllamaProvider(BaseProvider):
                         except Exception:
                             continue
 
-                        # Check for thinking field or content
+                        # Check for thinking field, tool calls, or content
                         msg = data.get("message", {})
+                        raw_tcs = msg.get("tool_calls") or []
+                        if isinstance(raw_tcs, list) and raw_tcs:
+                            for raw_tc in raw_tcs:
+                                fn = (raw_tc or {}).get("function") or {}
+                                fn_name = str(fn.get("name") or "").strip()
+                                if not fn_name:
+                                    continue
+                                raw_args = fn.get("arguments")
+                                if isinstance(raw_args, str):
+                                    try:
+                                        parsed_args = json.loads(raw_args)
+                                    except Exception:
+                                        parsed_args = {}
+                                elif isinstance(raw_args, dict):
+                                    parsed_args = raw_args
+                                else:
+                                    parsed_args = {}
+                                collected_tool_calls.append({
+                                    "id": f"ollama_call_{len(collected_tool_calls)}",
+                                    "name": fn_name,
+                                    "arguments": parsed_args if isinstance(parsed_args, dict) else {},
+                                })
+
                         thinking_content = msg.get("thinking")
                         text_content = msg.get("content", "")
 
@@ -284,6 +360,11 @@ class OllamaProvider(BaseProvider):
                                     yield StreamChunk(event_type="content_delta", content=text_content)
 
                         if data.get("done", False):
+                            if collected_tool_calls:
+                                yield StreamChunk(
+                                    event_type="tool_call",
+                                    metadata={"tool_calls": collected_tool_calls},
+                                )
                             elapsed = time.time() - start_time
                             prompt_tokens = data.get("prompt_eval_count", 0)
                             eval_tokens = data.get("eval_count", 0)

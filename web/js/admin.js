@@ -32,6 +32,7 @@ export function initAdminModule() {
       else if (activeSubtab === "invites") await renderInvites();
       else if (activeSubtab === "cleanup") await renderCleanup();
       else if (activeSubtab === "models") await renderModelsPing();
+      else if (activeSubtab === "mcp") await renderMcpSettings();
       else if (activeSubtab === "audit") await renderAuditLogs();
     } catch (err) {
       notify(err.message, "error");
@@ -314,10 +315,7 @@ export function initAdminModule() {
   }
 
   async function renderModelsPing() {
-    const [providers, mcpServers] = await Promise.all([
-      apiFetch("/api/providers"),
-      apiFetch("/api/mcp/servers").catch(() => []),
-    ]);
+    const providers = await apiFetch("/api/providers");
     contentEl.innerHTML = `
       <div class="admin-section">
         <h3>Server-Side LLM Providers</h3>
@@ -370,30 +368,6 @@ export function initAdminModule() {
           <button type="submit" class="btn btn-primary btn-sm">Ping</button>
         </form>
         <div id="ping-result" class="alert hidden"></div>
-      </div>
-
-      <div class="admin-section">
-        <h3>MCP Servers (Tool Integrations)</h3>
-        <div class="table-wrap">
-        <table class="data-table">
-          <thead><tr><th>ID</th><th>Name</th><th>Status</th><th>Tools</th><th>Action</th></tr></thead>
-          <tbody>
-            ${mcpServers.map((s) => `
-              <tr>
-                <td><code>${esc(s.server_id)}</code></td>
-                <td>
-                  <div><strong>${esc(s.name)}</strong></div>
-                  <div class="small muted">${esc(s.description || "")}</div>
-                </td>
-                <td><span class="pill">${esc(s.status)}</span></td>
-                <td class="small">${(s.tools && s.tools.length) ? s.tools.map((t) => `<code>${esc(t.name)}</code>`).join(", ") : `<span class="muted">Click Ping to discover</span>`}</td>
-                <td><button type="button" class="btn btn-primary btn-sm" data-ping-mcp="${esc(s.server_id)}">Ping MCP</button></td>
-              </tr>
-            `).join("")}
-          </tbody>
-        </table>
-        </div>
-        <div id="mcp-ping-result" class="alert hidden" style="margin-top:10px;"></div>
       </div>
 
       <div class="admin-section">
@@ -459,24 +433,6 @@ export function initAdminModule() {
       box.textContent = `${res.ok ? "OK" : "FAIL"} (${res.latency_ms} ms): ${res.message}`;
     });
 
-    contentEl.querySelectorAll("[data-ping-mcp]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const sid = btn.dataset.pingMcp;
-        const box = document.getElementById("mcp-ping-result");
-        box.className = "alert alert-info";
-        box.textContent = `Pinging MCP '${sid}'...`;
-        box.classList.remove("hidden");
-        const res = await apiFetch(`/api/admin/mcp/${encodeURIComponent(sid)}/ping`, { method: "POST" });
-        await renderModelsPing();
-        const refreshedBox = document.getElementById("mcp-ping-result");
-        if (refreshedBox) {
-          refreshedBox.className = `alert ${res.ok ? "alert-success" : "alert-error"}`;
-          refreshedBox.textContent = `[${sid}] ${res.ok ? "OK" : "FAIL"} (${res.latency_ms} ms): ${res.message}`;
-          refreshedBox.classList.remove("hidden");
-        }
-      });
-    });
-
     document.getElementById("key-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       const res = await apiFetch("/api/admin/config/api-key", {
@@ -488,6 +444,215 @@ export function initAdminModule() {
       });
       notify(res.message, res.success ? "success" : "error");
       await renderModelsPing();
+    });
+  }
+
+  function renderMcpToolEditorHtml(serverId, tool) {
+    const cfg = tool.config || {};
+    const sid = esc(serverId);
+    const tname = esc(tool.name);
+    const checked = tool.enabled ? "checked" : "";
+
+    let customFieldsHtml = "";
+    if (serverId === "web_search" && tool.name === "web_search") {
+      const tl = String(cfg.default_timelimit || "");
+      const bk = String(cfg.default_backend || "cascade");
+      const regionVal = (!cfg.default_region || cfg.default_region === "wt-wt") ? "us-en" : cfg.default_region;
+      customFieldsHtml = `
+        <label>Default Max Results
+          <input type="number" min="1" max="10" data-tool-field="default_max_results" value="${esc(cfg.default_max_results ?? 5)}" />
+        </label>
+        <label>Max Results Cap
+          <input type="number" min="1" max="10" data-tool-field="max_results_cap" value="${esc(cfg.max_results_cap ?? 10)}" />
+        </label>
+        <label>Default Region
+          <input type="text" data-tool-field="default_region" value="${esc(regionVal)}" placeholder="us-en" />
+        </label>
+        <label>Default Backend
+          <select data-tool-field="default_backend">
+            <option value="cascade" ${bk === "cascade" ? "selected" : ""}>cascade (auto-fallback)</option>
+            <option value="yahoo" ${bk === "yahoo" ? "selected" : ""}>yahoo</option>
+            <option value="duckduckgo" ${bk === "duckduckgo" ? "selected" : ""}>duckduckgo</option>
+            <option value="bing" ${bk === "bing" ? "selected" : ""}>bing</option>
+            <option value="auto" ${bk === "auto" ? "selected" : ""}>auto (ddgs default)</option>
+          </select>
+        </label>
+        <label>Default Time Limit
+          <select data-tool-field="default_timelimit">
+            <option value="" ${tl === "" ? "selected" : ""}>Any time</option>
+            <option value="d" ${tl === "d" ? "selected" : ""}>Past Day (d)</option>
+            <option value="w" ${tl === "w" ? "selected" : ""}>Past Week (w)</option>
+            <option value="m" ${tl === "m" ? "selected" : ""}>Past Month (m)</option>
+            <option value="y" ${tl === "y" ? "selected" : ""}>Past Year (y)</option>
+          </select>
+        </label>
+      `;
+    } else if (serverId === "web_search" && tool.name === "fetch_webpage") {
+      customFieldsHtml = `
+        <label>Default Max Chars
+          <input type="number" min="500" max="12000" step="100" data-tool-field="default_max_chars" value="${esc(cfg.default_max_chars ?? 4000)}" />
+        </label>
+        <label>Max Chars Cap
+          <input type="number" min="500" max="12000" step="100" data-tool-field="max_chars_cap" value="${esc(cfg.max_chars_cap ?? 12000)}" />
+        </label>
+      `;
+    } else {
+      customFieldsHtml = `
+        <label style="flex:1;min-width:240px;">Tool Config (JSON)
+          <input type="text" data-tool-json="1" value="${esc(JSON.stringify(cfg))}" />
+        </label>
+      `;
+    }
+
+    return `
+      <form class="mcp-tool-card" data-mcp-tool-form="1" data-server-id="${sid}" data-tool-name="${tname}">
+        <div class="mcp-tool-header">
+          <div>
+            <strong><code>${tname}</code></strong>
+            <div class="small muted">${esc(tool.description || "")}</div>
+          </div>
+          <label class="small" style="display:flex;align-items:center;gap:6px;font-weight:600;">
+            <input type="checkbox" data-tool-enabled="1" ${checked} /> Enabled
+          </label>
+        </div>
+        <div class="inline-form" style="margin-top:8px;margin-bottom:0;">
+          ${customFieldsHtml}
+          <button type="submit" class="btn btn-secondary btn-sm">Save Tool</button>
+        </div>
+      </form>
+    `;
+  }
+
+  async function renderMcpSettings() {
+    const servers = await apiFetch("/api/admin/mcp/servers");
+    contentEl.innerHTML = `
+      <div class="admin-section">
+        <h3>Admin MCP Control &amp; Tool Settings</h3>
+        <p class="muted small">
+          Only administrators can view or edit MCP server policies and per-tool defaults. Only models that support native tool calling receive enabled tools and draft their own tool calls.
+        </p>
+      </div>
+      <div id="mcp-ping-result" class="alert hidden"></div>
+      ${servers.map((s) => {
+        const modes = new Set(s.allowed_modes || []);
+        const allowResearch = modes.has("research") || modes.has("exploration");
+        const allowClassroom = modes.has("classroom");
+        const srvTimeout = (s.config && s.config.timeout_seconds) ?? 25;
+        return `
+          <div class="admin-section">
+            <div class="mcp-server-header">
+              <div>
+                <h3 style="margin:0;">${esc(s.name)} <code>${esc(s.server_id)}</code></h3>
+                <div class="small muted">${esc(s.description || "")}</div>
+              </div>
+              <div class="row-actions" style="align-items:center;">
+                <span class="pill ${s.enabled ? "pill-ok" : "pill-warn"}">${s.enabled ? "Enabled" : "Disabled"} · ${esc(s.status)}</span>
+                <button type="button" class="btn btn-primary btn-sm" data-ping-mcp="${esc(s.server_id)}">Ping MCP</button>
+              </div>
+            </div>
+
+            <form class="inline-form" data-mcp-server-form="1" data-server-id="${esc(s.server_id)}" style="margin-top:12px;">
+              <label style="flex-direction:row;align-items:center;gap:6px;padding:6px 0;">
+                <input type="checkbox" data-srv-enabled="1" ${s.enabled ? "checked" : ""} /> Server Enabled
+              </label>
+              <label style="flex-direction:row;align-items:center;gap:6px;padding:6px 0;">
+                <input type="checkbox" data-srv-mode="research" ${allowResearch ? "checked" : ""} /> Research Mode
+              </label>
+              <label style="flex-direction:row;align-items:center;gap:6px;padding:6px 0;">
+                <input type="checkbox" data-srv-mode="classroom" ${allowClassroom ? "checked" : ""} /> Classroom Mode
+              </label>
+              <label>Max Tool Rounds
+                <input type="number" min="1" max="8" data-srv-rounds="1" value="${esc(s.max_tool_rounds ?? 4)}" style="width:90px;" />
+              </label>
+              <label>Timeout (sec)
+                <input type="number" min="5" max="120" data-srv-timeout="1" value="${esc(srvTimeout)}" style="width:90px;" />
+              </label>
+              <button type="submit" class="btn btn-primary btn-sm">Save Server Settings</button>
+            </form>
+
+            <h4 style="margin:12px 0 8px;font-size:13px;">Tools (${(s.tools || []).length})</h4>
+            <div style="display:flex;flex-direction:column;gap:8px;">
+              ${(s.tools || []).map((t) => renderMcpToolEditorHtml(s.server_id, t)).join("")}
+            </div>
+          </div>
+        `;
+      }).join("")}
+    `;
+
+    contentEl.querySelectorAll("[data-ping-mcp]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const sid = btn.dataset.pingMcp;
+        const box = document.getElementById("mcp-ping-result");
+        box.className = "alert alert-info";
+        box.textContent = `Pinging MCP '${sid}'...`;
+        box.classList.remove("hidden");
+        const res = await apiFetch(`/api/admin/mcp/${encodeURIComponent(sid)}/ping`, { method: "POST" });
+        await renderMcpSettings();
+        const refreshed = document.getElementById("mcp-ping-result");
+        if (refreshed) {
+          refreshed.className = `alert ${res.ok ? "alert-success" : "alert-error"}`;
+          refreshed.textContent = `[${sid}] ${res.ok ? "OK" : "FAIL"} (${res.latency_ms} ms): ${res.message}`;
+          refreshed.classList.remove("hidden");
+        }
+      });
+    });
+
+    contentEl.querySelectorAll("[data-mcp-server-form]").forEach((form) => {
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const sid = form.dataset.serverId;
+        const enabled = Boolean(form.querySelector("[data-srv-enabled]")?.checked);
+        const allowed_modes = [];
+        if (form.querySelector('[data-srv-mode="research"]')?.checked) {
+          allowed_modes.push("research", "exploration");
+        }
+        if (form.querySelector('[data-srv-mode="classroom"]')?.checked) {
+          allowed_modes.push("classroom");
+        }
+        const max_tool_rounds = Number(form.querySelector("[data-srv-rounds]")?.value || 4);
+        const timeout_seconds = Number(form.querySelector("[data-srv-timeout]")?.value || 25);
+        await apiFetch(`/api/admin/mcp/servers/${encodeURIComponent(sid)}`, {
+          method: "PATCH",
+          body: JSON.stringify({
+            enabled,
+            allowed_modes,
+            max_tool_rounds,
+            config: { timeout_seconds },
+          }),
+        });
+        notify(`Saved MCP server settings for '${sid}'.`, "success");
+        await renderMcpSettings();
+      });
+    });
+
+    contentEl.querySelectorAll("[data-mcp-tool-form]").forEach((form) => {
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const sid = form.dataset.serverId;
+        const tname = form.dataset.toolName;
+        const enabled = Boolean(form.querySelector("[data-tool-enabled]")?.checked);
+        let config = {};
+        const jsonInput = form.querySelector("[data-tool-json]");
+        if (jsonInput) {
+          try {
+            config = JSON.parse(jsonInput.value || "{}");
+          } catch {
+            notify("Invalid JSON in tool config.", "error");
+            return;
+          }
+        } else {
+          form.querySelectorAll("[data-tool-field]").forEach((inp) => {
+            const k = inp.dataset.toolField;
+            config[k] = inp.type === "number" ? Number(inp.value) : inp.value;
+          });
+        }
+        await apiFetch(`/api/admin/mcp/servers/${encodeURIComponent(sid)}/tools/${encodeURIComponent(tname)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ enabled, config }),
+        });
+        notify(`Saved tool settings for '${sid}:${tname}'.`, "success");
+        await renderMcpSettings();
+      });
     });
   }
 

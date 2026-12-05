@@ -9,6 +9,8 @@ Attachment Ingestion (OCR/Vision/Document RAG + Dynamic Image Registry)
 
 import asyncio
 from dataclasses import dataclass
+import inspect
+import json
 from pathlib import Path
 import re
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Set, Tuple
@@ -291,22 +293,81 @@ class BackendOrchestrator:
         hierarchy: HierarchicalModelController,
         build_messages_fn: Callable[[bool, List[Any], List[str]], List[Message]],
         allow_self_promote: bool,
+        available_tools: Optional[List[Dict[str, Any]]] = None,
+        tool_executor: Optional[Callable[[str, Dict[str, Any]], Awaitable[Dict[str, Any]]]] = None,
+        max_tool_rounds: int = 4,
+        mcp_trace: Optional[Dict[str, Any]] = None,
+        user_status: str = "active",
     ) -> AsyncIterator[Tuple[StreamChunk, List[ImageArtifact]]]:
         """
-        Streams LLM output while buffering only long enough to intercept either:
-        - [[ATTACH_IMAGE:<id>]] for vision self-promotion, or
-        - [[DELEGATE:<tier>[:<ref>][|<reason>]]] for DAG-enforced hierarchical switching.
+        Streams LLM output while handling:
+        - [[ATTACH_IMAGE:<id>]] for vision self-promotion,
+        - [[DELEGATE:<tier>[:<ref>][|<reason>]]] for DAG-enforced hierarchical switching, and
+        - Native model-initiated MCP tool calls (strictly for tool-capable models).
         Yields (chunk, promoted_artifacts).
         """
         handoff_notes: List[str] = []
+        tool_messages: List[Message] = []
         self_promotions_done = 0
         blocked_retries = 0
         disable_directives_once = False
+        tool_rounds = 0
+        unsupported_tools_warned = False
+        tool_hint_added = False
 
-        for _iteration in range(5):
+        if mcp_trace is not None:
+            mcp_trace.setdefault(
+                "tools_offered",
+                [t["function"]["name"] for t in (available_tools or []) if isinstance(t, dict) and t.get("function")],
+            )
+            mcp_trace.setdefault("model_supports_tools", None)
+            mcp_trace.setdefault("tool_calls", [])
+            web_offered = any(
+                (t.get("function") or {}).get("name") == "web_search" for t in (available_tools or [])
+            )
+            mcp_trace.setdefault(
+                "web_search",
+                {"enabled": web_offered, "queries": [], "sources": [], "error": None},
+            )
+
+        max_iterations = 5 + max(0, int(max_tool_rounds or 0))
+        for _iteration in range(max_iterations):
             is_recovery_pass = disable_directives_once
             allowed_targets = [] if is_recovery_pass else hierarchy.get_allowed_targets()
             disable_directives_once = False
+
+            supports_tools = False
+            if available_tools and tool_executor:
+                try:
+                    supports_tools = await provider.model_supports_tools(hierarchy.current_model)
+                except Exception:
+                    supports_tools = False
+                if mcp_trace is not None:
+                    mcp_trace["model_supports_tools"] = supports_tools
+                if not supports_tools and not unsupported_tools_warned:
+                    unsupported_tools_warned = True
+                    yield (
+                        StreamChunk(
+                            event_type="status",
+                            content=(
+                                f"Model '{hierarchy.current_model}' does not support native tool calling; "
+                                "answering without MCP tools."
+                            ),
+                        ),
+                        [],
+                    )
+
+            tools_for_call = (
+                available_tools
+                if (available_tools and tool_executor and supports_tools and tool_rounds < max_tool_rounds)
+                else None
+            )
+            if tools_for_call and not tool_hint_added:
+                tool_hint_added = True
+                handoff_notes.append(
+                    "You have access to MCP tools. Only invoke a tool when fresh external info or a page read helps; "
+                    "draft concise, focused queries (do not paste the whole conversation) and cite titles and URLs returned."
+                )
 
             can_intercept_attach = (
                 allow_self_promote
@@ -324,16 +385,27 @@ class BackendOrchestrator:
                 hierarchy.current_supports_vision,
                 allowed_targets,
                 handoff_notes,
-            )
+            ) + tool_messages
 
             prefix_buf = ""
+            turn_text_so_far = ""
             committed = not can_intercept
             intercepted_attach_id: Optional[str] = None
             intercepted_delegate: Optional[DelegationDirective] = None
+            pending_tool_calls: List[Dict[str, Any]] = []
             pending_metadata: Optional[StreamChunk] = None
 
-            async for chunk in provider.generate_stream(messages=messages, model=hierarchy.current_model):
+            gen_kwargs: Dict[str, Any] = {"messages": messages, "model": hierarchy.current_model}
+            if tools_for_call is not None:
+                try:
+                    if "tools" in inspect.signature(provider.generate_stream).parameters:
+                        gen_kwargs["tools"] = tools_for_call
+                except (TypeError, ValueError):
+                    gen_kwargs["tools"] = tools_for_call
+
+            async for chunk in provider.generate_stream(**gen_kwargs):
                 if chunk.event_type == "content_delta":
+                    turn_text_so_far += chunk.content
                     if committed:
                         yield chunk, []
                         continue
@@ -355,13 +427,75 @@ class BackendOrchestrator:
                     committed = True
                     yield StreamChunk(event_type="content_delta", content=prefix_buf), []
                     prefix_buf = ""
+                elif chunk.event_type == "tool_call":
+                    pending_tool_calls = list((chunk.metadata or {}).get("tool_calls") or [])
                 elif chunk.event_type == "metadata":
-                    if committed:
-                        yield chunk, []
-                    else:
-                        pending_metadata = chunk
+                    pending_metadata = chunk
                 else:
                     yield chunk, []
+
+            if pending_tool_calls and tool_executor and tool_rounds < max_tool_rounds:
+                tool_rounds += 1
+                tool_messages.append(
+                    Message(
+                        role="assistant",
+                        content=turn_text_so_far,
+                        tool_calls=pending_tool_calls,
+                    )
+                )
+                for tc in pending_tool_calls:
+                    tc_name = str(tc.get("name") or "").strip()
+                    tc_args = tc.get("arguments") if isinstance(tc.get("arguments"), dict) else {}
+                    tc_id = str(tc.get("id") or f"call_{tool_rounds}_{tc_name}")
+                    yield (
+                        StreamChunk(
+                            event_type="status",
+                            content=f"MCP Tool Call [{tc_name}]: {json.dumps(tc_args, ensure_ascii=False)}",
+                        ),
+                        [],
+                    )
+                    tool_res = await tool_executor(tc_name, tc_args)
+                    raw_data = tool_res.get("data") if isinstance(tool_res.get("data"), dict) else {}
+                    raw_results = raw_data.get("results") if isinstance(raw_data.get("results"), list) else []
+
+                    if mcp_trace is not None:
+                        err_detail = None
+                        if not tool_res.get("ok"):
+                            err_detail = str(raw_data.get("error") or tool_res.get("text") or "Tool error")[:200]
+                        mcp_trace["tool_calls"].append(
+                            {
+                                "tool": tc_name,
+                                "server_id": tool_res.get("server_id", ""),
+                                "arguments": tc_args,
+                                "ok": bool(tool_res.get("ok")),
+                                "results_count": len(raw_results),
+                                **({"error": err_detail} if err_detail else {}),
+                            }
+                        )
+                        if tc_name == "web_search":
+                            ws_trace = mcp_trace["web_search"]
+                            ws_trace["enabled"] = True
+                            q = str(raw_data.get("query") or tc_args.get("query") or "").strip()
+                            if q and q not in ws_trace["queries"]:
+                                ws_trace["queries"].append(q)
+                            existing_urls = {s.get("url") for s in ws_trace["sources"] if isinstance(s, dict)}
+                            for src in raw_results:
+                                if isinstance(src, dict) and src.get("url") and src.get("url") not in existing_urls:
+                                    ws_trace["sources"].append(src)
+                                    existing_urls.add(src.get("url"))
+                            if not tool_res.get("ok"):
+                                ws_trace["error"] = raw_data.get("error") or tool_res.get("text")
+
+                    tool_output_text = tool_res.get("text") or json.dumps(raw_data or {}, ensure_ascii=False)
+                    tool_messages.append(
+                        Message(
+                            role="tool",
+                            content=tool_output_text,
+                            tool_call_id=tc_id,
+                            name=tc_name,
+                        )
+                    )
+                continue
 
             if not intercepted_delegate and not intercepted_attach_id and not committed and prefix_buf:
                 parsed_delegate = parse_delegate_directive(prefix_buf)
@@ -520,11 +654,15 @@ class BackendOrchestrator:
     async def process_turn_stream(
         self,
         user_input: str,
+        user_status: str = "active",
         attached_file_path: Optional[str] = None,
         confirm_low_density_ocr: Optional[bool] = None,
         low_density_callback: Optional[LowDensityCallback] = None,
         extra_rag_contexts: Optional[List[AnnotatedContextObject]] = None,
         extra_metadata: Optional[Dict[str, Any]] = None,
+        available_tools: Optional[List[Dict[str, Any]]] = None,
+        tool_executor: Optional[Callable[[str, Dict[str, Any]], Awaitable[Dict[str, Any]]]] = None,
+        max_tool_rounds: int = 4,
     ) -> AsyncIterator[StreamChunk]:
         """Executes the full RAG & multimodal-aware pipeline for a single turn."""
         if not self.tier_assignment or not self.router:
@@ -548,6 +686,11 @@ class BackendOrchestrator:
             paths_to_check.append(attached_file_path)
         else:
             paths_to_check.extend(self.extract_file_paths(user_input))
+
+        # --- Admin Approval Check for Pending Users ---
+        if user_status == "pending":
+            yield StreamChunk(event_type="status", content="Your account is pending admin approval. Please wait for an administrator to authorize your access.")
+            return
 
         resolved_files: List[Path] = []
         for raw_p in paths_to_check:
@@ -866,16 +1009,21 @@ class BackendOrchestrator:
                 handoff_notes=handoff_notes,
             )
 
-        # 8. Streaming Inference with Hierarchical Delegation & Vision Promotion Interceptor
+        # 8. Streaming Inference with Hierarchical Delegation, Vision Promotion & Native Tool Calling
         full_response_text = ""
         total_eval_tokens = 0
         last_metadata: Dict[str, Any] = {}
+        mcp_trace: Dict[str, Any] = {}
 
         async for chunk, promoted_arts in self._stream_with_hierarchical_interceptor(
             provider=provider,
             hierarchy=hierarchy,
             build_messages_fn=build_inference_messages,
             allow_self_promote=True,
+            available_tools=available_tools,
+            tool_executor=tool_executor,
+            max_tool_rounds=max_tool_rounds,
+            mcp_trace=mcp_trace if (available_tools and tool_executor) else None,
         ):
             for p_art in promoted_arts:
                 if p_art.image_id not in promoted_this_turn:
@@ -973,6 +1121,7 @@ class BackendOrchestrator:
                 "suggestions": suggestions,
                 "session_title": self.session_state.title,
                 "total_tokens_used": self.session_state.total_tokens_used,
+                **({"mcp": mcp_trace} if mcp_trace else {}),
                 **(extra_metadata or {}),
             },
         )

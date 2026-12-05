@@ -1,11 +1,12 @@
 import { apiFetch } from "./api.js";
-import { esc, showConfirmModal, showFormModal } from "./shell.js";
+import { esc, renameChatWithDuplicatePrompt, showConfirmModal, showFormModal } from "./shell.js";
 
 export function initWorkspaceModule({
   onSelectChat,
   onSelectClassroom,
   onCreateClassroomClick,
   onWorkspacesUpdated,
+  onChatRenamed,
 }) {
   const treeEl = document.getElementById("workspace-tree");
   const newClassroomBtn = document.getElementById("new-classroom-btn");
@@ -19,6 +20,9 @@ export function initWorkspaceModule({
   let currentMode = "classroom";
   let activeChatId = null;
   let activeClassroomId = null;
+  const expandedWorkspaces = new Set();
+  const expandedClassrooms = new Set();
+  const WS_PREVIEW_LIMIT = 3;
 
   function getModeChats() {
     return chats
@@ -75,22 +79,34 @@ export function initWorkspaceModule({
       <div class="chat-item ${extraClass} ${isActive ? "active" : ""}" data-chat-id="${esc(c.id)}">
         <span class="${pillClass}" title="${isClassroom ? "Classroom" : "Research"}">${modeTag}</span>
         <span class="chat-item-title" title="${esc(c.title)}">${esc(c.title)}</span>
-        <button type="button" class="icon-btn" data-del-chat="${esc(c.id)}" title="Delete chat">✕</button>
+        <span class="chat-item-actions">
+          <button type="button" class="icon-btn" data-rename-chat="${esc(c.id)}" data-chat-title="${esc(c.title)}" title="Rename chat">✎</button>
+          <button type="button" class="icon-btn" data-dup-chat="${esc(c.id)}" title="Duplicate chat">⧉</button>
+          <button type="button" class="icon-btn" data-del-chat="${esc(c.id)}" title="Delete chat">✕</button>
+        </span>
       </div>
     `;
   }
 
   function renderClassroomBlock(cr, crChats, extraClass = "") {
     const isActive = cr.id === activeClassroomId && !activeChatId;
+    const hasActiveChat = crChats.some((c) => c.id === activeChatId);
+    if (hasActiveChat) expandedClassrooms.add(cr.id);
+    const isExpanded = expandedClassrooms.has(cr.id);
+    const caret = isExpanded ? "▾" : "▸";
     return `
       <div class="classroom-block ${extraClass}">
         <div class="classroom-row ${isActive ? "active" : ""}" data-open-cr="${esc(cr.id)}">
+          ${crChats.length
+            ? `<button type="button" class="icon-btn classroom-toggle-btn" data-toggle-cr="${esc(cr.id)}" title="Toggle classroom chats (${crChats.length})">${caret}</button>`
+            : `<span class="classroom-toggle-spacer"></span>`}
           <span class="chat-item-title" title="${esc(cr.name)}">🏫 ${esc(cr.name)}</span>
-          <span>
+          <span style="display:inline-flex;align-items:center;gap:2px;">
+            ${crChats.length ? `<span class="small muted">${crChats.length}</span>` : ""}
             <button type="button" class="icon-btn" data-add-cr-chat="${esc(cr.id)}" title="New chat in classroom">+</button>
           </span>
         </div>
-        ${crChats.length ? `
+        ${crChats.length && isExpanded ? `
           <div class="classroom-nested-chats">
             ${crChats.map((c) => renderChatRow(c)).join("")}
           </div>
@@ -99,25 +115,41 @@ export function initWorkspaceModule({
     `;
   }
 
+  function renderWorkspaceChatList(ws, wsChats, emptyLabel) {
+    const activeIdx = wsChats.findIndex((c) => c.id === activeChatId);
+    if (activeIdx >= WS_PREVIEW_LIMIT) {
+      expandedWorkspaces.add(ws.id);
+    }
+    const isExpanded = expandedWorkspaces.has(ws.id);
+    const hasOverflow = wsChats.length > WS_PREVIEW_LIMIT;
+    const visibleChats = (!hasOverflow || isExpanded) ? wsChats : wsChats.slice(0, WS_PREVIEW_LIMIT);
+    const hiddenCount = wsChats.length - visibleChats.length;
+    const toggleBtn = hasOverflow
+      ? `<button type="button" class="ws-expand-btn" data-toggle-ws="${esc(ws.id)}">${isExpanded ? "▴ Show fewer" : `▾ Show ${hiddenCount} more`}</button>`
+      : "";
+    return `
+      <div class="ws-children">
+        ${visibleChats.length ? visibleChats.map((c) => renderChatRow(c)).join("") : `<div class="muted small" style="padding:6px 8px;">${esc(emptyLabel)}</div>`}
+        ${toggleBtn}
+      </div>
+    `;
+  }
+
   function render() {
     updateModeControls();
     const modeChats = getModeChats();
-    const recent7 = modeChats.slice(0, 7);
-
     let html = "";
 
-    // 1. Recent Conversations (Top 7)
-    html += `<div class="sidebar-section">`;
-    html += `<div class="sidebar-section-title"><span>Recent Conversations</span><span class="small">${recent7.length}/7</span></div>`;
-    if (recent7.length === 0) {
-      html += `<div class="muted small" style="padding:4px 2px;">No recent conversations</div>`;
-    } else {
-      html += `<div class="unassigned-list">${recent7.map((c) => renderChatRow(c, "unassigned-item")).join("")}</div>`;
-    }
-    html += `</div>`;
-
-    // 2. Classrooms Category (Classroom mode only)
     if (currentMode === "classroom") {
+      // 1. Recent classroom-mode chats first — bare list with no header or counter
+      const recent7 = modeChats.slice(0, 7);
+      if (recent7.length > 0) {
+        html += `<div class="sidebar-section recent-chats-bare">`;
+        html += `<div class="unassigned-list">${recent7.map((c) => renderChatRow(c, "unassigned-item")).join("")}</div>`;
+        html += `</div>`;
+      }
+
+      // 2. Classrooms Category (with nested dropdown of classroom chats sorted by recency)
       const chatsByClassroom = new Map();
       modeChats.forEach((c) => {
         if (c.classroom_id) {
@@ -169,8 +201,8 @@ export function initWorkspaceModule({
       html += `</div>`;
     }
 
-    // 3. Independent Conversations Category
-    const independentChats = currentMode === "classroom"
+    // Independent Conversations (Classroom mode) OR Conversations (Research mode; no recent-chats block)
+    const scopedChats = currentMode === "classroom"
       ? modeChats.filter((c) => !c.classroom_id)
       : modeChats;
 
@@ -179,7 +211,7 @@ export function initWorkspaceModule({
     workspaces.forEach((w) => chatsByWs.set(w.id, []));
     const unassignedChats = [];
 
-    independentChats.forEach((c) => {
+    scopedChats.forEach((c) => {
       if (c.workspace_id && wsIds.has(c.workspace_id)) {
         chatsByWs.get(c.workspace_id).push(c);
       } else {
@@ -187,9 +219,11 @@ export function initWorkspaceModule({
       }
     });
 
+    const convTitle = currentMode === "classroom" ? "Independent Conversations" : "Conversations";
     html += `<div class="sidebar-section">`;
-    html += `<div class="sidebar-section-title"><span>Independent Conversations</span></div>`;
+    html += `<div class="sidebar-section-title"><span>${convTitle}</span></div>`;
 
+    // All workspaces pinned at the top of this section above all unassigned conversations
     workspaces.forEach((ws) => {
       const wsChats = chatsByWs.get(ws.id) || [];
       html += `
@@ -197,14 +231,12 @@ export function initWorkspaceModule({
           <div class="workspace-header">
             <span>📁 ${esc(ws.name)}</span>
             <span>
-              <button type="button" class="icon-btn" data-add-ws-chat="${esc(ws.id)}" title="New independent chat in workspace">+</button>
+              <button type="button" class="icon-btn" data-add-ws-chat="${esc(ws.id)}" title="New chat in workspace">+</button>
               <button type="button" class="icon-btn" data-rename-ws="${esc(ws.id)}" data-ws-name="${esc(ws.name)}" title="Rename">✎</button>
               <button type="button" class="icon-btn" data-del-ws="${esc(ws.id)}" title="Delete workspace">✕</button>
             </span>
           </div>
-          <div class="ws-children">
-            ${wsChats.length ? wsChats.map((c) => renderChatRow(c)).join("") : `<div class="muted small" style="padding:6px 8px;">No chats</div>`}
-          </div>
+          ${renderWorkspaceChatList(ws, wsChats, "No chats")}
         </div>
       `;
     });
@@ -214,7 +246,8 @@ export function initWorkspaceModule({
       html += unassignedChats.map((c) => renderChatRow(c, "unassigned-item")).join("");
       html += `</div>`;
     } else if (!workspaces.length) {
-      html += `<div class="muted small" style="padding:4px 2px;">No independent conversations yet</div>`;
+      const emptyMsg = currentMode === "classroom" ? "No independent conversations yet" : "No conversations yet";
+      html += `<div class="muted small" style="padding:4px 2px;">${emptyMsg}</div>`;
     }
     html += `</div>`;
 
@@ -227,9 +260,29 @@ export function initWorkspaceModule({
       });
     }
 
+    treeEl.querySelectorAll("[data-toggle-cr]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const crId = btn.dataset.toggleCr;
+        if (expandedClassrooms.has(crId)) expandedClassrooms.delete(crId);
+        else expandedClassrooms.add(crId);
+        render();
+      });
+    });
+
+    treeEl.querySelectorAll("[data-toggle-ws]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const wsId = btn.dataset.toggleWs;
+        if (expandedWorkspaces.has(wsId)) expandedWorkspaces.delete(wsId);
+        else expandedWorkspaces.add(wsId);
+        render();
+      });
+    });
+
     treeEl.querySelectorAll("[data-open-cr]").forEach((el) => {
       el.addEventListener("click", (e) => {
-        if (e.target.closest("[data-add-cr-chat]")) return;
+        if (e.target.closest("[data-add-cr-chat]") || e.target.closest("[data-toggle-cr]")) return;
         const crId = el.dataset.openCr;
         setActiveSelection({ chatId: null, classroomId: crId });
         if (onSelectClassroom) onSelectClassroom(crId);
@@ -245,10 +298,33 @@ export function initWorkspaceModule({
 
     treeEl.querySelectorAll("[data-chat-id]").forEach((el) => {
       el.addEventListener("click", (e) => {
-        if (e.target.closest("[data-del-chat]")) return;
+        if (e.target.closest("[data-del-chat], [data-rename-chat], [data-dup-chat]")) return;
         const cid = el.dataset.chatId;
         setActiveSelection({ chatId: cid, classroomId: null });
         onSelectChat(cid);
+      });
+    });
+
+    treeEl.querySelectorAll("[data-rename-chat]").forEach((btn) => {
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const updated = await renameChatWithDuplicatePrompt(btn.dataset.renameChat, btn.dataset.chatTitle || "");
+        if (!updated) return;
+        await refresh();
+        if (onChatRenamed) onChatRenamed(updated);
+      });
+    });
+
+    treeEl.querySelectorAll("[data-dup-chat]").forEach((btn) => {
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const cid = btn.dataset.dupChat;
+        const dup = await apiFetch(`/api/chats/${encodeURIComponent(cid)}/duplicate`, {
+          method: "POST",
+        });
+        setActiveSelection({ chatId: dup.id, classroomId: null });
+        await refresh();
+        onSelectChat(dup.id);
       });
     });
 
@@ -353,6 +429,7 @@ export function initWorkspaceModule({
     refresh,
     setMode,
     setActiveSelection,
+    createChat,
     getWorkspaces: () => workspaces,
     getClassrooms: () => classrooms,
     getChats: () => chats,

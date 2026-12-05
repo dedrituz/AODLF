@@ -34,6 +34,9 @@ class OpenAICompatibleProvider(BaseProvider):
         self._model_vision_cache: Dict[str, bool] = {
             m.id: bool(m.capabilities.vision) for m in self.default_models
         }
+        self._model_tools_cache: Dict[str, bool] = {
+            m.id: bool(m.capabilities.tools) for m in self.default_models
+        }
 
     def _get_headers(self) -> Dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -114,6 +117,7 @@ class OpenAICompatibleProvider(BaseProvider):
                             continue
 
                         self._model_vision_cache[mid] = has_vision
+                        self._model_tools_cache[mid] = has_tools
                         pricing = MODEL_PRICING.get(mid, {"input": 0.0, "output": 0.0})
 
                         models.append(
@@ -172,24 +176,62 @@ class OpenAICompatibleProvider(BaseProvider):
                 return self._model_vision_cache[model_id]
         return self._heuristic_vision_check(model_id)
 
+    async def model_supports_tools(self, model_id: str) -> bool:
+        """Checks cached cloud model metadata, default catalog, or tool-calling heuristics."""
+        if model_id in self._model_tools_cache:
+            return self._model_tools_cache[model_id]
+        for m in self.default_models:
+            if m.id == model_id:
+                self._model_tools_cache[model_id] = bool(m.capabilities.tools)
+                return self._model_tools_cache[model_id]
+        return self._heuristic_tools_check(model_id)
+
     async def generate_stream(
         self,
         messages: List[Message],
         model: str,
         temperature: float = 0.7,
-        max_tokens: Optional[int] = None
+        max_tokens: Optional[int] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
     ) -> AsyncIterator[StreamChunk]:
-        """Streams OpenAI-compatible chat completions."""
+        """Streams OpenAI-compatible chat completions including native tool calls."""
         url = f"{self.base_url}/chat/completions"
 
         has_images_in_payload = any(bool(m.images) for m in messages)
         supports_vision = (
             await self.model_supports_vision(model) if has_images_in_payload else False
         )
+        use_tools = bool(tools) and (await self.model_supports_tools(model))
 
         formatted_messages = []
         for m in messages:
-            if m.images and supports_vision:
+            if m.role == "tool":
+                formatted_messages.append({
+                    "role": "tool",
+                    "tool_call_id": m.tool_call_id or "call_0",
+                    "content": m.content,
+                })
+            elif m.role == "assistant" and m.tool_calls:
+                formatted_messages.append({
+                    "role": "assistant",
+                    "content": m.content or None,
+                    "tool_calls": [
+                        {
+                            "id": tc.get("id") or f"call_{i}",
+                            "type": "function",
+                            "function": {
+                                "name": tc.get("name", ""),
+                                "arguments": (
+                                    json.dumps(tc.get("arguments"))
+                                    if isinstance(tc.get("arguments"), dict)
+                                    else str(tc.get("arguments") or "{}")
+                                ),
+                            },
+                        }
+                        for i, tc in enumerate(m.tool_calls)
+                    ],
+                })
+            elif m.images and supports_vision:
                 # Vision multimodal format
                 content_parts: List[Dict[str, Any]] = [{"type": "text", "text": m.content}]
                 for img_b64 in m.images:
@@ -209,11 +251,15 @@ class OpenAICompatibleProvider(BaseProvider):
         }
         if max_tokens:
             payload["max_tokens"] = max_tokens
+        if use_tools and tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
 
         yield StreamChunk(event_type="status", content=f"Requesting {self.provider_id.title()} ({model})...")
 
         start_time = time.time()
         token_count = 0
+        tool_call_accum: Dict[int, Dict[str, Any]] = {}
 
         try:
             async with httpx.AsyncClient(timeout=120.0) as client:
@@ -245,6 +291,21 @@ class OpenAICompatibleProvider(BaseProvider):
 
                         delta = choices[0].get("delta", {})
 
+                        # Accumulate streamed OpenAI delta tool_calls
+                        for raw_tc in (delta.get("tool_calls") or []):
+                            tc_idx = int(raw_tc.get("index", 0))
+                            entry = tool_call_accum.setdefault(
+                                tc_idx,
+                                {"id": raw_tc.get("id") or f"call_{tc_idx}", "name": "", "arguments_str": ""},
+                            )
+                            if raw_tc.get("id"):
+                                entry["id"] = raw_tc["id"]
+                            fn = raw_tc.get("function") or {}
+                            if fn.get("name"):
+                                entry["name"] += fn["name"]
+                            if fn.get("arguments"):
+                                entry["arguments_str"] += fn["arguments"]
+
                         # DeepSeek or OpenAI reasoning_content
                         reasoning = delta.get("reasoning_content") or delta.get("thinking")
                         if reasoning:
@@ -254,6 +315,29 @@ class OpenAICompatibleProvider(BaseProvider):
                         if text_delta:
                             token_count += 1
                             yield StreamChunk(event_type="content_delta", content=text_delta)
+
+                    if tool_call_accum:
+                        finalized_calls: List[Dict[str, Any]] = []
+                        for idx in sorted(tool_call_accum.keys()):
+                            entry = tool_call_accum[idx]
+                            fn_name = str(entry.get("name") or "").strip()
+                            if not fn_name:
+                                continue
+                            raw_args = entry.get("arguments_str") or "{}"
+                            try:
+                                parsed_args = json.loads(raw_args)
+                            except Exception:
+                                parsed_args = {}
+                            finalized_calls.append({
+                                "id": entry.get("id") or f"call_{idx}",
+                                "name": fn_name,
+                                "arguments": parsed_args if isinstance(parsed_args, dict) else {},
+                            })
+                        if finalized_calls:
+                            yield StreamChunk(
+                                event_type="tool_call",
+                                metadata={"tool_calls": finalized_calls},
+                            )
 
                     elapsed = time.time() - start_time
                     tokens_per_sec = (token_count / elapsed) if elapsed > 0 else 0

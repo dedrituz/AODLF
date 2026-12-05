@@ -30,16 +30,23 @@ async function main() {
   chatModule = initChatModule({
     onChatListMutated: () => workspaceModule.refresh(),
     onBackFromChat: () => openChatInPane(null),
+    onOpenChat: (chatId) => openChatInPane(chatId),
   });
 
   workspaceModule = initWorkspaceModule({
     onSelectChat: (chatId) => openChatInPane(chatId),
     onWorkspacesUpdated: (wsList) => chatModule.updateWorkspaceOptions(wsList),
+    onChatRenamed: (chat) => chatModule.syncChatTitle(chat),
   });
 
   workspaceModule.setMode("exploration");
   chatModule.setModeUI("exploration");
   await workspaceModule.refresh();
+
+  const emptyNewBtn = document.getElementById("empty-new-chat-btn");
+  if (emptyNewBtn) {
+    emptyNewBtn.addEventListener("click", () => workspaceModule.createChat());
+  }
 
   const parts = window.location.pathname.split("/").filter(Boolean);
   if (parts[0] === "research" && parts[1]) {
@@ -51,12 +58,7 @@ async function main() {
     }
   }
 
-  const researchChats = workspaceModule.getModeChats();
-  if (researchChats.length > 0) {
-    await openChatInPane(researchChats[0].id);
-  } else {
-    await openChatInPane(null);
-  }
+  await openChatInPane(null);
 }
 
 main();

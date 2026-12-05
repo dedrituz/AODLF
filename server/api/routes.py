@@ -1,8 +1,9 @@
 ﻿"""
-FastAPI REST, SSE, and Web UI Application Routes for the AODLF Server (v0.4.0).
+FastAPI REST, SSE, and Web UI Application Routes for the AODLF Server (v0.4.1).
 """
 
 from contextlib import asynccontextmanager
+import json
 import os
 from pathlib import Path
 import re
@@ -112,6 +113,38 @@ class ChatOrchestratorPool:
         orch.session_state.turn_count = max_turn
 
         self._pool[chat_id] = orch
+        return orch
+
+    def _hydrate_messages(self, orch: BackendOrchestrator, messages: List[Dict[str, Any]]) -> None:
+        orch.context_manager.clear_history(clear_documents=False, clear_images=False)
+        max_turn = 0
+        for msg in messages:
+            t_idx = int(msg.get("turn_index") or 0)
+            if t_idx > max_turn:
+                max_turn = t_idx
+            orch.context_manager.messages.append(
+                Message(
+                    role=msg["role"],
+                    content=msg["content"],
+                    metadata={"turn_index": t_idx, **(msg.get("metadata") or {})},
+                )
+            )
+        orch.session_state.turn_count = max_turn
+
+    def sync_active_branch(self, chat_id: str) -> None:
+        orch = self._pool.get(chat_id)
+        if orch is None:
+            return
+        persisted_msgs = self.db.list_active_messages(chat_id)
+        self._hydrate_messages(orch, persisted_msgs)
+
+    def prepare_branch_context(
+        self,
+        chat_record: Dict[str, Any],
+        ancestor_messages: List[Dict[str, Any]],
+    ) -> BackendOrchestrator:
+        orch = self.get(chat_record)
+        self._hydrate_messages(orch, ancestor_messages)
         return orch
 
     def release(self, chat_id: str) -> None:
@@ -368,6 +401,8 @@ def create_app(
         classroom_id: Optional[str] = None
         provider_id: Optional[str] = None
         model_override: Optional[str] = None
+        check_duplicate: bool = False
+        resolve_duplicate: Optional[str] = None
 
     class ClassroomCreateRequest(BaseModel):
         name: str
@@ -437,6 +472,7 @@ def create_app(
         provider_id: Optional[str] = None
         model_override: Optional[str] = None
         clear_model_override: bool = False
+        resolve_duplicate: Optional[str] = None
 
     class ChatStreamRequest(BaseModel):
         prompt: str
@@ -448,6 +484,14 @@ def create_app(
         learning_mode: Optional[str] = None
         confirm_low_density_ocr: Optional[bool] = None
         enable_web_search: bool = False
+        parent_message_id: Optional[str] = None
+        regenerate_from_user_message_id: Optional[str] = None
+
+    class SelectBranchRequest(BaseModel):
+        message_id: str
+
+    class ForkChatRequest(BaseModel):
+        message_id: str
 
     class MCPToolCallRequest(BaseModel):
         arguments: Dict[str, Any] = Field(default_factory=dict)
@@ -468,6 +512,7 @@ def create_app(
     class AdminUpdateUserRequest(BaseModel):
         display_name: Optional[str] = None
         access_level: Optional[int] = None
+        status: Optional[str] = None
 
     class SuspendUserRequest(BaseModel):
         reason: Optional[str] = "Suspended by an administrator."
@@ -489,6 +534,16 @@ def create_app(
 
     class DefaultProviderRequest(BaseModel):
         provider_id: Optional[str] = None
+
+    class MCPServerUpdateRequest(BaseModel):
+        enabled: Optional[bool] = None
+        allowed_modes: Optional[List[str]] = None
+        max_tool_rounds: Optional[int] = None
+        config: Optional[Dict[str, Any]] = None
+
+    class MCPToolUpdateRequest(BaseModel):
+        enabled: Optional[bool] = None
+        config: Optional[Dict[str, Any]] = None
 
     # --- Helper ---
 
@@ -868,6 +923,7 @@ def create_app(
                 display_name=req.display_name,
                 password_hash=pw_hash,
                 access_level=target_level,
+                status='pending',
             )
         except ValueError as ve:
             raise HTTPException(status_code=400, detail=str(ve))
@@ -1748,18 +1804,34 @@ def create_app(
     async def create_chat(req: ChatCreateRequest, user: Dict[str, Any] = Depends(get_current_user)):
         if req.classroom_id:
             _require_classroom_member(req.classroom_id, user)
+        requested_title = (req.title or "").strip() or "New Conversation"
+        if (
+            req.check_duplicate
+            and req.resolve_duplicate != "auto"
+            and db.find_duplicate_chat_title(user["id"], requested_title)
+        ):
+            suggested = db.resolve_unique_chat_title(user["id"], requested_title)
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "DUPLICATE_CHAT_TITLE",
+                    "suggested_title": suggested,
+                    "detail": f"A chat named '{requested_title}' already exists.",
+                },
+            )
         resolved_pid = (req.provider_id or "").strip()
         if not resolved_pid:
             resolved_pid = (await provider_manager.resolve_default_provider_id()) or ""
         try:
             chat = db.create_chat(
                 owner_id=user["id"],
-                title=req.title or "New Conversation",
+                title=requested_title,
                 mode="classroom" if req.classroom_id else req.mode,
                 workspace_id=None if req.classroom_id else req.workspace_id,
                 classroom_id=req.classroom_id,
                 provider_id=resolved_pid,
                 model_override=req.model_override,
+                auto_deduplicate=True,
             )
         except ValueError as ve:
             raise HTTPException(status_code=400, detail=str(ve))
@@ -1781,7 +1853,7 @@ def create_app(
     @application.get("/api/chats/{chat_id}")
     async def get_chat_detail(chat_id: str, user: Dict[str, Any] = Depends(get_current_user)):
         chat = _require_owned_chat(chat_id, user)
-        messages = db.list_messages(chat_id)
+        messages = db.list_active_messages(chat_id)
         return {**chat, "messages": messages}
 
     @application.patch("/api/chats/{chat_id}")
@@ -1793,6 +1865,23 @@ def create_app(
         chat = _require_owned_chat(chat_id, user)
         if req.mode is not None and req.mode != chat["mode"]:
             raise HTTPException(status_code=400, detail="Chat mode is immutable after creation.")
+        if req.title is not None:
+            clean_req_title = req.title.strip()
+            if (
+                clean_req_title
+                and clean_req_title.lower() != (chat.get("title") or "").strip().lower()
+                and req.resolve_duplicate != "auto"
+                and db.find_duplicate_chat_title(user["id"], clean_req_title, exclude_chat_id=chat_id)
+            ):
+                suggested = db.resolve_unique_chat_title(user["id"], clean_req_title, exclude_chat_id=chat_id)
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "DUPLICATE_CHAT_TITLE",
+                        "suggested_title": suggested,
+                        "detail": f"A chat named '{clean_req_title}' already exists.",
+                    },
+                )
         ws_val = None if req.clear_workspace else (req.workspace_id if req.workspace_id is not None else _UNSET)
         override_val = None if req.clear_model_override else (req.model_override if req.model_override is not None else _UNSET)
         try:
@@ -1804,6 +1893,7 @@ def create_app(
                 workspace_id=ws_val,
                 provider_id=req.provider_id if req.provider_id is not None else _UNSET,
                 model_override=override_val,
+                auto_deduplicate=bool(req.resolve_duplicate == "auto"),
             )
         except ValueError as ve:
             raise HTTPException(status_code=400, detail=str(ve))
@@ -1816,6 +1906,87 @@ def create_app(
                 orch.session_state.title = updated["title"]
 
         return updated
+
+    @application.patch("/api/chats/{chat_id}/branches/select")
+    async def select_chat_branch(
+        chat_id: str,
+        req: SelectBranchRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        _require_owned_chat(chat_id, user)
+        try:
+            messages = db.select_branch(chat_id, user["id"], req.message_id)
+        except ValueError as ve:
+            raise HTTPException(status_code=404, detail=str(ve))
+        chat_pool.sync_active_branch(chat_id)
+        updated_chat = db.get_chat(chat_id)
+        return {**updated_chat, "messages": messages}
+
+    @application.delete("/api/chats/{chat_id}/messages/{message_id}")
+    async def delete_chat_message_branch(
+        chat_id: str,
+        message_id: str,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        _require_owned_chat(chat_id, user)
+        try:
+            result = db.delete_message_subtree(chat_id, user["id"], message_id)
+        except ValueError as ve:
+            raise HTTPException(status_code=404, detail=str(ve))
+        chat_pool.sync_active_branch(chat_id)
+        db.log_audit(
+            actor_id=user["id"],
+            actor_email=user["email"],
+            actor_level=int(user["access_level"]),
+            action="message_branch_deleted",
+            target_type="chat",
+            target_id=chat_id,
+            details={"message_id": message_id, "deleted_count": result["deleted_count"]},
+        )
+        return result
+
+    @application.post("/api/chats/{chat_id}/fork")
+    async def fork_chat_at_message(
+        chat_id: str,
+        req: ForkChatRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        _require_owned_chat(chat_id, user)
+        try:
+            forked = db.fork_chat(chat_id, user["id"], req.message_id)
+        except ValueError as ve:
+            raise HTTPException(status_code=404, detail=str(ve))
+        db.log_audit(
+            actor_id=user["id"],
+            actor_email=user["email"],
+            actor_level=int(user["access_level"]),
+            action="chat_forked",
+            target_type="chat",
+            target_id=forked["id"],
+            details={"source_chat_id": chat_id, "target_message_id": req.message_id, "title": forked["title"]},
+        )
+        return forked
+
+    @application.post("/api/chats/{chat_id}/duplicate")
+    async def duplicate_chat_endpoint(
+        chat_id: str,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        _require_owned_chat(chat_id, user)
+        try:
+            duplicated = db.duplicate_chat(chat_id, user["id"])
+        except ValueError as ve:
+            raise HTTPException(status_code=404, detail=str(ve))
+        db.log_audit(
+            actor_id=user["id"],
+            actor_email=user["email"],
+            actor_level=int(user["access_level"]),
+            action="chat_duplicated",
+            target_type="chat",
+            target_id=duplicated["id"],
+            details={"source_chat_id": chat_id, "title": duplicated["title"]},
+        )
+        return duplicated
 
     @application.get("/api/chats/{chat_id}/repositories")
     async def list_chat_linked_repositories(chat_id: str, user: Dict[str, Any] = Depends(get_current_user)):
@@ -1965,13 +2136,54 @@ def create_app(
         user: Dict[str, Any] = Depends(get_current_user),
     ):
         chat = _require_owned_chat(chat_id, user)
-        orch = chat_pool.get(chat)
+
+        # Resolve branching mode:
+        # 1) regenerate_from_user_message_id -> Resend / Regenerate (branch at AI reply)
+        # 2) parent_message_id               -> Edit & Resend (branch at User prompt; "__ROOT__" for root)
+        # 3) default                         -> Append to active branch tail
+        regen_user_msg: Optional[Dict[str, Any]] = None
+        branch_parent_id: Any = _UNSET
+        is_branch_turn = False
+        effective_prompt = req.prompt
+        resolved_attachment_id = req.attachment_id
+
+        if req.regenerate_from_user_message_id:
+            target = db.get_message(req.regenerate_from_user_message_id)
+            if not target or target["chat_id"] != chat_id or target["role"] != "user":
+                raise HTTPException(status_code=404, detail="Target user message not found for resend/regenerate.")
+            regen_user_msg = target
+            is_branch_turn = True
+            effective_prompt = target["content"]
+            parent_id = target.get("parent_message_id")
+            try:
+                ancestors = db.get_ancestor_path(chat_id, parent_id) if parent_id else []
+            except ValueError as ve:
+                raise HTTPException(status_code=404, detail=str(ve))
+            orch = chat_pool.prepare_branch_context(chat, ancestors)
+            if not resolved_attachment_id and isinstance(target.get("metadata"), dict):
+                prev_aid = target["metadata"].get("attachment_id")
+                if prev_aid and db.get_attachment(prev_aid):
+                    resolved_attachment_id = prev_aid
+        elif req.parent_message_id is not None:
+            is_branch_turn = True
+            branch_parent_id = None if req.parent_message_id == "__ROOT__" else req.parent_message_id
+            if branch_parent_id is not None:
+                try:
+                    ancestors = db.get_ancestor_path(chat_id, branch_parent_id)
+                except ValueError as ve:
+                    raise HTTPException(status_code=404, detail=str(ve))
+            else:
+                ancestors = []
+            orch = chat_pool.prepare_branch_context(chat, ancestors)
+        else:
+            orch = chat_pool.get(chat)
+            chat_pool.sync_active_branch(chat_id)
 
         effective_file_path: Optional[str] = None
         attached_label: Optional[str] = None
-        if req.attachment_id:
+        if resolved_attachment_id:
             att = _resolve_attachment_for_scope(
-                req.attachment_id, scope_type="chat", scope_id=chat_id, user=user
+                resolved_attachment_id, scope_type="chat", scope_id=chat_id, user=user
             )
             effective_file_path = att["stored_path"]
             attached_label = att["original_filename"]
@@ -2006,14 +2218,51 @@ def create_app(
         extra_rag_contexts = await _collect_shared_rag_for_chat(
             chat=chat,
             user=user,
-            query=req.prompt,
+            query=effective_prompt,
         )
 
         prev_turn_count = orch.session_state.turn_count
 
-        async def event_generator():
-            from server.providers.base import StreamChunk
+        openai_tools, tool_map, max_tool_rounds = await mcp_manager.get_openai_tools_for_turn(
+            mode=chat["mode"],
+            db=db,
+            allow_web_search=req.enable_web_search,
+        )
 
+        async def _exec_mcp_tool(tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+            entry = tool_map.get(tool_name)
+            if not entry:
+                err_payload = {"ok": False, "error": f"Tool '{tool_name}' is not enabled or available."}
+                return {
+                    "ok": False,
+                    "server_id": "",
+                    "tool_name": tool_name,
+                    "text": json.dumps(err_payload),
+                    "data": err_payload,
+                    "is_error": True,
+                }
+            srv_id, real_name, tool_cfg = entry
+            clean_cfg = {k: v for k, v in tool_cfg.items() if k != "_timeout_seconds"}
+            timeout_sec = float(tool_cfg.get("_timeout_seconds", 25) or 25)
+            constrained_args = mcp_manager.apply_tool_constraints(srv_id, real_name, arguments, clean_cfg)
+            res = await mcp_manager.call_tool(srv_id, real_name, constrained_args, timeout=timeout_sec)
+            db.log_audit(
+                actor_id=user["id"],
+                actor_email=user["email"],
+                actor_level=int(user["access_level"]),
+                action="mcp_tool_called",
+                target_type="mcp_server",
+                target_id=f"{srv_id}:{real_name}",
+                details={
+                    "chat_id": chat_id,
+                    "tool_name": real_name,
+                    "arguments": constrained_args,
+                    "ok": bool(res.get("ok")),
+                },
+            )
+            return res
+
+        async def event_generator():
             assistant_chunks: List[str] = []
             thought_chunks: List[str] = []
             final_meta: Optional[Dict[str, Any]] = None
@@ -2021,74 +2270,18 @@ def create_app(
             cancelled = False
 
             if await request.is_disconnected():
+                chat_pool.sync_active_branch(chat_id)
                 return
 
-            turn_extra_contexts = list(extra_rag_contexts)
-            turn_extra_metadata: Dict[str, Any] = {}
-
-            if req.enable_web_search:
-                search_query = (req.prompt or "").strip()[:300]
-                if search_query:
-                    yield SSEFormatter.format_chunk(
-                        StreamChunk(
-                            event_type="status",
-                            content=f"MCP Web Search: Searching for '{search_query}'...",
-                        )
-                    )
-                    web_res = await mcp_manager.call_tool(
-                        "web_search",
-                        "web_search",
-                        {"query": search_query, "max_results": 5},
-                    )
-                    data_payload = web_res.get("data") if isinstance(web_res.get("data"), dict) else {}
-                    results = data_payload.get("results") or []
-                    err_msg = None if web_res.get("ok") else (data_payload.get("error") or web_res.get("text") or "Web search failed")
-                    if results:
-                        lines: List[str] = []
-                        for idx, item in enumerate(results, start=1):
-                            title = item.get("title") or item.get("url") or "Untitled"
-                            item_url = item.get("url") or ""
-                            snippet = item.get("snippet") or ""
-                            lines.append(f"[{idx}] {title}\nURL: {item_url}\nSnippet: {snippet}")
-                        turn_extra_contexts.append(
-                            AnnotatedContextObject(
-                                type="web_context",
-                                source=search_query,
-                                method="MCP_WEB_SEARCH",
-                                confidence=0.85,
-                                content="\n\n".join(lines),
-                                metadata={"query": search_query, "sources": results},
-                            )
-                        )
-                        yield SSEFormatter.format_chunk(
-                            StreamChunk(
-                                event_type="status",
-                                content=f"MCP Web Search: Retrieved {len(results)} web source(s).",
-                            )
-                        )
-                    else:
-                        note = f" ({err_msg})" if err_msg else ""
-                        yield SSEFormatter.format_chunk(
-                            StreamChunk(
-                                event_type="status",
-                                content=f"MCP Web Search: No web results returned{note}; continuing without web context.",
-                            )
-                        )
-                    turn_extra_metadata["mcp"] = {
-                        "web_search": {
-                            "enabled": True,
-                            "query": search_query,
-                            "sources": results,
-                            "error": err_msg,
-                        }
-                    }
-
             async for chunk in orch.process_turn_stream(
-                user_input=req.prompt,
+                user_input=effective_prompt,
                 attached_file_path=effective_file_path,
                 confirm_low_density_ocr=req.confirm_low_density_ocr,
-                extra_rag_contexts=turn_extra_contexts,
-                extra_metadata=turn_extra_metadata or None,
+                extra_rag_contexts=extra_rag_contexts,
+                available_tools=openai_tools or None,
+                tool_executor=_exec_mcp_tool if openai_tools else None,
+                max_tool_rounds=max_tool_rounds or 1,
+                user_status=user["status"],
             ):
                 if await request.is_disconnected():
                     cancelled = True
@@ -2106,31 +2299,57 @@ def create_app(
             # Persist turn only if inference actually completed cleanly (not disconnected/cancelled/errored)
             if final_meta is not None and not had_error and not cancelled:
                 turn_idx = orch.session_state.turn_count or (prev_turn_count + 1)
-                user_msg_meta: Dict[str, Any] = {}
-                if req.attachment_id:
-                    user_msg_meta["attachment_id"] = req.attachment_id
-                if attached_label:
-                    user_msg_meta["attached_filename"] = attached_label
-                db.add_message(
-                    chat_id=chat_id,
-                    turn_index=turn_idx,
-                    role="user",
-                    content=req.prompt,
-                    metadata=user_msg_meta,
-                )
                 assistant_meta = dict(final_meta)
                 if thought_chunks:
                     assistant_meta["thought"] = "".join(thought_chunks)
-                db.add_message(
-                    chat_id=chat_id,
-                    turn_index=turn_idx,
-                    role="assistant",
-                    content="".join(assistant_chunks),
-                    metadata=assistant_meta,
-                )
+
+                if regen_user_msg is not None:
+                    turn_idx = int(regen_user_msg.get("turn_index") or turn_idx)
+                    assistant_msg = db.add_message(
+                        chat_id=chat_id,
+                        turn_index=turn_idx,
+                        role="assistant",
+                        content="".join(assistant_chunks),
+                        metadata=assistant_meta,
+                        parent_message_id=regen_user_msg["id"],
+                    )
+                    db.select_branch(chat_id, user["id"], assistant_msg["id"])
+                else:
+                    user_msg_meta: Dict[str, Any] = {}
+                    if resolved_attachment_id:
+                        user_msg_meta["attachment_id"] = resolved_attachment_id
+                    if attached_label:
+                        user_msg_meta["attached_filename"] = attached_label
+                    user_msg = db.add_message(
+                        chat_id=chat_id,
+                        turn_index=turn_idx,
+                        role="user",
+                        content=effective_prompt,
+                        metadata=user_msg_meta,
+                        parent_message_id=branch_parent_id,
+                    )
+                    assistant_msg = db.add_message(
+                        chat_id=chat_id,
+                        turn_index=turn_idx,
+                        role="assistant",
+                        content="".join(assistant_chunks),
+                        metadata=assistant_meta,
+                        parent_message_id=user_msg["id"],
+                    )
+                    db.select_branch(chat_id, user["id"], assistant_msg["id"])
+
                 new_title = final_meta.get("session_title")
-                if new_title and prev_turn_count == 0:
-                    db.update_chat(chat_id=chat_id, owner_id=user["id"], title=new_title)
+                if new_title and prev_turn_count == 0 and not is_branch_turn:
+                    updated_chat = db.update_chat(
+                        chat_id=chat_id,
+                        owner_id=user["id"],
+                        title=new_title,
+                        auto_deduplicate=True,
+                    )
+                    if updated_chat and chat_id in chat_pool._pool:
+                        chat_pool._pool[chat_id].session_state.title = updated_chat["title"]
+
+                chat_pool.sync_active_branch(chat_id)
                 db.log_audit(
                     actor_id=user["id"],
                     actor_email=user["email"],
@@ -2142,9 +2361,19 @@ def create_app(
                         "turn_index": turn_idx,
                         "mode": orch.session_state.learning_mode,
                         "model": (final_meta.get("routing") or {}).get("model"),
-                        "web_search_used": bool(req.enable_web_search),
+                        "branch_turn": is_branch_turn,
+                        "mcp_tools_called": [
+                            tc.get("tool")
+                            for tc in ((final_meta.get("mcp") or {}).get("tool_calls") or [])
+                        ],
+                        "web_search_used": any(
+                            tc.get("tool") == "web_search"
+                            for tc in ((final_meta.get("mcp") or {}).get("tool_calls") or [])
+                        ),
                     },
                 )
+            else:
+                chat_pool.sync_active_branch(chat_id)
 
         return EventSourceResponse(event_generator())
 
@@ -2481,6 +2710,7 @@ def create_app(
             user_id=user_id,
             display_name=req.display_name,
             access_level=req.access_level,
+            status=req.status,
             bump_token=level_changed,
         )
         org = db.get_org_settings()
@@ -2491,7 +2721,7 @@ def create_app(
             action="admin_update_user",
             target_type="user",
             target_id=user_id,
-            details={"display_name": req.display_name, "access_level": req.access_level},
+            details={"display_name": req.display_name, "access_level": req.access_level, "status": req.status},
         )
         return sanitize_user(updated, org["role_labels"])
 
@@ -2820,32 +3050,132 @@ def create_app(
     ):
         return db.list_audit_logs(limit=limit, action=action, source=source)
 
-    # --- MCP Integration Endpoints (Web Search active) ---
+    # --- MCP Availability (Authenticated) & Admin-Only MCP Management ---
+
+    @application.get("/api/mcp/availability")
+    async def get_mcp_availability(
+        mode: str = Query(default="research"),
+        _user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        web_avail = mcp_manager.is_server_available_for_mode("web_search", mode, db=db)
+        any_tools = any(
+            mcp_manager.is_server_available_for_mode(s["server_id"], mode, db=db)
+            for s in mcp_manager.list_servers()
+        )
+        return {"web_search_available": web_avail, "any_tools_available": any_tools}
 
     @application.get("/api/mcp/servers")
-    async def list_mcp_servers(_user: Dict[str, Any] = Depends(get_current_user)):
-        return mcp_manager.list_servers()
+    async def list_mcp_servers(_admin: Dict[str, Any] = Depends(require_admin)):
+        return mcp_manager.list_admin_servers(db=db)
 
     @application.post("/api/mcp/servers/{server_id}/tools/{tool_name}")
     async def call_mcp_server_tool(
         server_id: str,
         tool_name: str,
         req: MCPToolCallRequest,
-        user: Dict[str, Any] = Depends(get_current_user),
+        admin: Dict[str, Any] = Depends(require_admin),
     ):
         if not mcp_manager.has_server(server_id):
             raise HTTPException(status_code=404, detail=f"MCP server '{server_id}' not found.")
         res = await mcp_manager.call_tool(server_id, tool_name, req.arguments)
         db.log_audit(
-            actor_id=user["id"],
-            actor_email=user["email"],
-            actor_level=int(user["access_level"]),
+            actor_id=admin["id"],
+            actor_email=admin["email"],
+            actor_level=int(admin["access_level"]),
             action="mcp_tool_called",
             target_type="mcp_server",
             target_id=f"{server_id}:{tool_name}",
             details={"ok": bool(res.get("ok")), "tool_name": tool_name},
         )
         return res
+
+    @application.get("/api/admin/mcp/servers")
+    async def admin_list_mcp_servers(_admin: Dict[str, Any] = Depends(require_admin)):
+        return mcp_manager.list_admin_servers(db=db)
+
+    @application.patch("/api/admin/mcp/servers/{server_id}")
+    async def admin_update_mcp_server(
+        server_id: str,
+        req: MCPServerUpdateRequest,
+        admin: Dict[str, Any] = Depends(require_admin),
+    ):
+        if not mcp_manager.has_server(server_id):
+            raise HTTPException(status_code=404, detail=f"MCP server '{server_id}' not found.")
+        cur = mcp_manager.get_effective_server_config(server_id, db=db)
+        new_enabled = cur["enabled"] if req.enabled is None else bool(req.enabled)
+        new_modes = cur["allowed_modes"] if req.allowed_modes is None else list(req.allowed_modes)
+        new_rounds = cur["max_tool_rounds"] if req.max_tool_rounds is None else int(req.max_tool_rounds)
+        new_config = {**cur.get("config", {}), **(req.config or {})}
+        db.upsert_mcp_server_setting(
+            server_id=server_id,
+            enabled=new_enabled,
+            allowed_modes=new_modes,
+            max_tool_rounds=new_rounds,
+            config=new_config,
+        )
+        updated = mcp_manager.get_effective_server_config(server_id, db=db)
+        db.log_audit(
+            actor_id=admin["id"],
+            actor_email=admin["email"],
+            actor_level=int(admin["access_level"]),
+            action="admin_mcp_server_updated",
+            target_type="mcp_server",
+            target_id=server_id,
+            details={
+                "enabled": updated["enabled"],
+                "allowed_modes": updated["allowed_modes"],
+                "max_tool_rounds": updated["max_tool_rounds"],
+            },
+        )
+        return updated
+
+    @application.patch("/api/admin/mcp/servers/{server_id}/tools/{tool_name}")
+    async def admin_update_mcp_tool(
+        server_id: str,
+        tool_name: str,
+        req: MCPToolUpdateRequest,
+        admin: Dict[str, Any] = Depends(require_admin),
+    ):
+        if not mcp_manager.has_server(server_id):
+            raise HTTPException(status_code=404, detail=f"MCP server '{server_id}' not found.")
+        cur = mcp_manager.get_effective_server_config(server_id, db=db)
+        cur_tool = next((t for t in cur.get("tools", []) if t["name"] == tool_name), None)
+        if not cur_tool:
+            raise HTTPException(status_code=404, detail=f"MCP tool '{tool_name}' not found on server '{server_id}'.")
+
+        new_enabled = cur_tool["enabled"] if req.enabled is None else bool(req.enabled)
+        new_config = {**cur_tool.get("config", {}), **(req.config or {})}
+        if server_id == "web_search" and tool_name == "web_search":
+            cap = max(1, min(int(new_config.get("max_results_cap", 10) or 10), 10))
+            def_res = max(1, min(int(new_config.get("default_max_results", 5) or 5), cap))
+            new_config["max_results_cap"] = cap
+            new_config["default_max_results"] = def_res
+            tl = str(new_config.get("default_timelimit") or "").strip().lower()
+            new_config["default_timelimit"] = tl if tl in ("d", "w", "m", "y") else ""
+        elif server_id == "web_search" and tool_name == "fetch_webpage":
+            cap_c = max(500, min(int(new_config.get("max_chars_cap", 12000) or 12000), 12000))
+            def_c = max(500, min(int(new_config.get("default_max_chars", 4000) or 4000), cap_c))
+            new_config["max_chars_cap"] = cap_c
+            new_config["default_max_chars"] = def_c
+
+        db.upsert_mcp_tool_setting(
+            server_id=server_id,
+            tool_name=tool_name,
+            enabled=new_enabled,
+            config=new_config,
+        )
+        updated = mcp_manager.get_effective_server_config(server_id, db=db)
+        updated_tool = next((t for t in updated.get("tools", []) if t["name"] == tool_name), None)
+        db.log_audit(
+            actor_id=admin["id"],
+            actor_email=admin["email"],
+            actor_level=int(admin["access_level"]),
+            action="admin_mcp_tool_updated",
+            target_type="mcp_tool",
+            target_id=f"{server_id}:{tool_name}",
+            details={"enabled": new_enabled, "config": new_config},
+        )
+        return updated_tool
 
     @application.post("/api/admin/mcp/{server_id}/ping")
     async def admin_ping_mcp_server(

@@ -6,7 +6,7 @@ cd "$SCRIPT_DIR"
 export PYTHONPATH="$PWD:$PYTHONPATH"
 
 echo "[INFO] Launching AODLF Server from: $PWD"
-echo "[INFO] Open http://127.0.0.1:8000 in your browser once started."
+echo "[INFO] Open http://127.0.0.1:22489 in your browser once started."
 python main.py "$@"
 EXIT_CODE=$?
 

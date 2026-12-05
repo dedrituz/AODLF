@@ -60,6 +60,7 @@ async function main() {
         await showClassroomsHome();
       }
     },
+    onOpenChat: (chatId) => openChatInPane(chatId),
   });
 
   workspaceModule = initWorkspaceModule({
@@ -67,6 +68,7 @@ async function main() {
     onSelectClassroom: (classroomId) => openClassroomDetail(classroomId),
     onCreateClassroomClick: (workspaces) => classroomModule.promptCreateClassroom(workspaces),
     onWorkspacesUpdated: (wsList) => chatModule.updateWorkspaceOptions(wsList),
+    onChatRenamed: (chat) => chatModule.syncChatTitle(chat),
   });
 
   workspaceModule.setMode("classroom");

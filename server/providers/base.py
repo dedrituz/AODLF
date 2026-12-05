@@ -109,17 +109,20 @@ class ModelInfo:
 
 @dataclass
 class StreamChunk:
-    event_type: str  # "status", "warning", "thought_delta", "content_delta", "metadata", "error"
+    event_type: str  # "status", "warning", "thought_delta", "content_delta", "tool_call", "metadata", "error"
     content: str = ""
     metadata: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
 class Message:
-    role: str  # "system", "user", "assistant"
+    role: str  # "system", "user", "assistant", "tool"
     content: str
     images: Optional[List[str]] = None  # Base64 or local paths for vision models
     metadata: Dict[str, Any] = field(default_factory=dict)
+    tool_calls: Optional[List[Dict[str, Any]]] = None  # [{"id": str, "name": str, "arguments": dict}]
+    tool_call_id: Optional[str] = None
+    name: Optional[str] = None
 
 
 class BaseProvider(ABC):
@@ -152,10 +155,11 @@ class BaseProvider(ABC):
         messages: List[Message],
         model: str,
         temperature: float = 0.7,
-        max_tokens: Optional[int] = None
+        max_tokens: Optional[int] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
     ) -> AsyncIterator[StreamChunk]:
         """
-        Streams generation output (thought tokens, content tokens, and final metadata).
+        Streams generation output (thought tokens, content tokens, tool calls, and final metadata).
         """
         pass
 
@@ -193,6 +197,22 @@ class BaseProvider(ABC):
         tokens = {tok for tok in re.split(r"[^a-z0-9]+", mid) if tok}
         return any(tok in tokens for tok in ("r1", "o1", "o3"))
 
+    @staticmethod
+    def _heuristic_tools_check(model_id: str) -> bool:
+        """Fallback heuristic checking known native tool-calling model identifiers."""
+        mid = (model_id or "").lower()
+        if not mid:
+            return False
+        non_tool_markers = ("o1-mini", "deepseek-r1-distill")
+        if any(marker in mid for marker in non_tool_markers):
+            return False
+        tool_markers = (
+            "gpt-4", "o3", "o4", "claude-3", "claude-4", "deepseek-chat",
+            "llama-3.1", "llama-3.3", "llama3.1", "llama3.3",
+            "qwen2.5", "qwen3", "mistral", "gemini",
+        )
+        return any(marker in mid for marker in tool_markers)
+
     async def model_supports_vision(self, model_id: str) -> bool:
         """Verifies whether the specified model supports visual/image inputs."""
         try:
@@ -203,3 +223,14 @@ class BaseProvider(ABC):
         except Exception:
             pass
         return self._heuristic_vision_check(model_id)
+
+    async def model_supports_tools(self, model_id: str) -> bool:
+        """Verifies whether the specified model supports native tool calling."""
+        try:
+            models = await self.list_models()
+            for m in models:
+                if m.id == model_id:
+                    return bool(m.capabilities.tools)
+        except Exception:
+            pass
+        return self._heuristic_tools_check(model_id)

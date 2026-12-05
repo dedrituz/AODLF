@@ -8,7 +8,7 @@ import os
 import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
-from server.config.settings import SUPPORTED_PROVIDERS, ProviderMeta, DEFAULT_ENV_PATH
+from server.config.settings import SUPPORTED_PROVIDERS, ProviderMeta, DEFAULT_ENV_PATH, TAILSCALE_FUNNEL_KEY
 
 
 class EnvStatus:
@@ -103,9 +103,30 @@ class EnvManager:
             raw_val = env_vars.get(meta.env_key)
 
         disabled_vals = {"", "off", "false", "disabled", "none", "null"}
+        explicit_disabled = {"off", "false", "disabled", "none", "null"}
 
         if meta.is_local and not meta.requires_key:
-            # Local providers (e.g. Ollama, Custom) are optional and disabled unless explicitly set to a URL
+            # Ollama auto-checks http://localhost:11434 by default unless explicitly disabled
+            if provider_id == "ollama":
+                if raw_val is not None and raw_val.strip().lower() in explicit_disabled:
+                    return EnvStatus(
+                        provider_id=provider_id,
+                        configured=False,
+                        error_message=f"Local provider '{provider_id}' is disabled (set {meta.env_key} to enable)",
+                    )
+                if raw_val is None or raw_val.strip() == "":
+                    return EnvStatus(provider_id=provider_id, configured=True, raw_value=meta.default_base_url)
+                if not raw_val.strip().lower().startswith(("http://", "https://")):
+                    return EnvStatus(
+                        provider_id=provider_id,
+                        configured=False,
+                        raw_value=raw_val,
+                        is_empty_or_placeholder=True,
+                        error_message=f"Found {meta.env_key} ('{raw_val}') but expected an http:// or https:// URL",
+                    )
+                return EnvStatus(provider_id=provider_id, configured=True, raw_value=raw_val.strip())
+
+            # Other local endpoints (Custom) remain optional until explicitly set to a URL
             if raw_val is None or raw_val.strip().lower() in disabled_vals:
                 return EnvStatus(
                     provider_id=provider_id,
@@ -215,7 +236,11 @@ class EnvManager:
         return True, f"Successfully saved {env_var_name} to {self.env_path.name}"
 
     def remove_key(self, provider_id: str) -> Tuple[bool, str]:
-        """Removes a provider API key / URL (or env key) from os.environ and .env."""
+        """Disables Ollama explicitly or removes a provider API key / URL from os.environ and .env."""
+        if provider_id.lower().strip() == "ollama":
+            _, msg = self.update_key("ollama", "disabled")
+            return True, f"Disabled Ollama auto-check ({msg})."
+
         env_var_name = self._resolve_env_var_name(provider_id)
         os.environ.pop(env_var_name, None)
 
@@ -254,3 +279,16 @@ class EnvManager:
             return False, f"Unknown provider '{provider_id}'."
         self.update_key("DEFAULT_PROVIDER", clean)
         return True, f"Default provider set to '{clean}'."
+
+    def get_funnel_enabled(self) -> bool:
+        """Returns True if Tailscale Funnel is enabled in .env."""
+        import os
+        val = os.getenv("AODLF_FUNNEL_ENABLED", "false").strip().lower()
+        return val in ("true", "1", "on")
+
+    def set_funnel_enabled(self, enabled: bool):
+        """Sets Tailscale Funnel status in .env."""
+        from server.config.settings import TAILSCALE_FUNNEL_KEY
+        val = "true" if enabled else "false"
+        # Using the existing update_key method from EnvManager
+        self.update_key(TAILSCALE_FUNNEL_KEY, val)

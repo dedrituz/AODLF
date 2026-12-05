@@ -79,11 +79,18 @@ async def get_current_user(
             },
         )
 
-    if user["status"] != "active" or int(user["token_version"]) != int(payload.get("tv", -1)):
+    is_token_mismatch = int(user["token_version"]) != int(payload.get("tv", -1))
+    if user["status"] in ("suspended", "deleted") or (is_token_mismatch and user["status"] != "pending"):
         raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Session is no longer valid. Please sign in again.",
+            status_code=403 if user["status"] == "suspended" else 401,
+            detail={
+                "code": "ACCOUNT_SUSPENDED" if user["status"] == "suspended" else "INVALID_SESSION",
+                "detail": f"Your account is {user['status'].replace('_', ' ')}.",
+                "reason": user.get("suspended_reason") or None,
+                "suspended_at": user.get("suspended_at"),
+            } if user["status"] != "pending" else {"code": "INVALID_SESSION", "detail": "Token mismatch."},
         )
+
 
     return user
 

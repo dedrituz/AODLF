@@ -1,8 +1,8 @@
 # AODLF Implementation Tracker
 
-> **Last Updated:** 04 December 2026, 00:45 IST
-> **Version:** v0.4.0
-> **Purpose:** Authoritative reference document for the current state of implementation. Intended for developer reference, agent context, and future modification anchoring. Complements `readme.md`.
+> **Last Updated:** 04 December 2026, 07:35 IST
+> **Version:** v0.4.1
+> **Purpose:** Authoritative reference document for the current state of implementation. Intended for developer reference, agent context, and future modification anchoring. Complements `README.md`.
 
 ---
 
@@ -30,7 +30,7 @@ AODLF (Automated Open-Domain Learning Framework) is a server-hosted, multi-user 
 - **Classroom Mode** — Course-scoped AI assistance grounded strictly in uploaded classroom materials and linked repositories, paired with Main Channel posts (with optional AI drafting), member moderation, and inline source citations (`[Source: <filename>, <page/section>]`).
 - **Research Mode** — Open-domain inquiry persisted per user and workspace, augmented with direct file uploads, linked Repositories, episodic RAG recall, and optional **Web Search MCP** grounding.
 
-**Architectural Pillars (v0.4.0):**
+**Architectural Pillars (v0.4.1):**
 - **Single Server-Side Software**: Browsers connect over localhost/Tailscale (`127.0.0.1` by default) via REST + SSE to FastAPI; all LLM APIs, local model endpoints, RAG indexing, RBAC auth, and MCP stdio subprocesses remain strictly server-side.
 - **4-Tier RBAC + Root CLI Control**: `Root (L0)` CLI-only -> `Admin (L1)` -> `Teacher/Lead (L2)` -> `Student/Member (L3)`, with invites, suspension lockscreen, non-destructive deletion + explicit purge, and unified `web` + `root_cli` audit logging.
 - **Classrooms, Repositories & Index-Once `ScopedRAGPool`**: Shared classroom/repository materials are chunked and embedded once into scope SQLite stores (`data/rag_classrooms/*.db`, `data/rag_repos/*.db`) and queried at inference time with per-user visibility filtering (`visible` / `hidden`).
@@ -58,7 +58,7 @@ AODLF/
 │   └── rag_repos/                           # Shared index-once Repository RAG SQLite DBs
 │
 ├── server/
-│   ├── __init__.py                          # Version declaration (__version__ = "0.4.0")
+│   ├── __init__.py                          # Version declaration (__version__ = "0.4.1")
 │   ├── root_ctl.py                          # Level 0 Root Admin CLI (13 subcommands via argparse + Rich)
 │   ├── api/
 │   │   ├── routes.py                        # FastAPI app factory, REST + SSE routes, ChatOrchestratorPool, ScopedRAGPool
@@ -126,21 +126,21 @@ AODLF/
 
 ## 3. Module-by-Module Implementation Status
 
-| Module | File(s) | Status | Responsibility |
-|--------|---------|--------|----------------|
-| Server Entry | `main.py`, `run.bat`, `run.sh` | Complete | Uvicorn launcher bound to `127.0.0.1` / `AODLF_HOST:AODLF_PORT` |
-| Version | `server/__init__.py` | Complete | `__version__ = "0.4.0"` synced across FastAPI & `/health` |
-| Root CLI | `server/root_ctl.py` | Complete | Level 0 Root operations (`init-org`, user lifecycle, purge, ping, audit, SQLite backup) |
-| Database | `server/db/database.py` | Complete | Thread-safe WAL SQLite store for org, users, invites, workspaces, classrooms, repos, chats, attachments, audit logs |
-| Auth & Security | `server/auth/*.py` | Complete | PBKDF2 hashing, JWT tokens, suspension & RBAC dependencies, SMTP/console notifications |
-| Config & Env | `server/config/*.py` | Complete | Optional local providers (`ollama`/`custom` require explicit URL), `DEFAULT_PROVIDER`, runtime paths |
-| Web API & Pools | `server/api/*.py` | Complete | FastAPI multi-page + REST + SSE server, `ChatOrchestratorPool`, `ScopedRAGPool`, request disconnect abort |
-| Orchestrator | `server/core/*.py` | Complete | 9-stage pipeline, `extra_rag_contexts`, `extra_metadata`, concurrent auto-title & predictive suggestions |
-| Multimodal & OCR | `server/multimodal/*.py` | Complete | Hybrid PDF/DOCX/code parsing, 3-tuple OCR, `ImageRegistry` late projection, `MCP_WEB_SEARCH` formatting |
-| Providers & Routing | `server/providers/*.py`, `server/routing/*.py` | Complete | 7 providers, hardware scanner, capability-based tiering, 2-pass router with history, DAG delegation |
-| Hybrid RAG | `server/rag/*.py` | Complete | Chunking, 3-tier embeddings, Dense+BM25+RRF, `allowed_doc_ids` filtering |
-| MCP Layer | `server/mcp/*.py` | Complete | Extensible stdio `MCPClientManager` + standalone DuckDuckGo `web_search` & SSRF-safe `fetch_webpage` server |
-| Multi-Page Web UI | `web/*.html`, `web/css/*`, `web/js/*` | Complete | 6 sub-pages, zero external CDNs, custom modals, Stop/Cancel SSE, Markdown + Copy code blocks |
+| Module              | File(s)                                        | Status   | Responsibility                                                                                                                                                              |
+| ------------------- | ---------------------------------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Server Entry        | `main.py`, `run.bat`, `run.sh`                 | Complete | Uvicorn launcher bound to `127.0.0.1` / `AODLF_HOST:AODLF_PORT` with automatic Tailscale Funnel lifecycle management (start on boot, stop on shutdown).                     |
+| Version             | `server/__init__.py`                           | Complete | `__version__ = "0.4.1"` synced across FastAPI & `/health`                                                                                                                   |
+| Root CLI            | `server/root_ctl.py`                           | Complete | Level 0 Root operations (`init-org`, user lifecycle, purge, ping, audit, SQLite backup)                                                                                     |
+| Database            | `server/db/database.py`                        | Complete | Thread-safe WAL SQLite store for org, users, invites, workspaces, classrooms, repos, tree-branched chats/messages, attachments, MCP settings, audit logs                    |
+| Auth & Security     | `server/auth/*.py`                             | Complete | PBKDF2 hashing, JWT tokens, suspension & RBAC dependencies, SMTP/console notifications                                                                                      |
+| Config & Env        | `server/config/*.py`                           | Complete | Auto-checked local `ollama` (explicitly disableable), opt-in `custom`, `DEFAULT_PROVIDER`, runtime paths, declarative Tailscale Funnelling control via AODLF_FUNNEL_ENABLED |
+| Web API & Pools     | `server/api/*.py`                              | Complete | FastAPI multi-page + REST + SSE server, `ChatOrchestratorPool` (branch-path sync), `ScopedRAGPool`, request disconnect abort                                                |
+| Orchestrator        | `server/core/*.py`                             | Complete | 9-stage pipeline, `extra_rag_contexts`, `extra_metadata`, concurrent smart-cased auto-title & predictive suggestions                                                        |
+| Multimodal & OCR    | `server/multimodal/*.py`                       | Complete | Hybrid PDF/DOCX/code parsing, 3-tuple OCR, `ImageRegistry` late projection, `MCP_WEB_SEARCH` formatting                                                                     |
+| Providers & Routing | `server/providers/*.py`, `server/routing/*.py` | Complete | 7 providers (with Ollama loopback proxy bypass), hardware scanner, capability-based tiering, 2-pass router with history, DAG delegation                                     |
+| Hybrid RAG          | `server/rag/*.py`                              | Complete | Chunking, 3-tier embeddings, Dense+BM25+RRF, `allowed_doc_ids` filtering                                                                                                    |
+| MCP Layer           | `server/mcp/*.py`                              | Complete | Admin-configurable stdio `MCPClientManager` + cascade DuckDuckGo/Yahoo/Bing `web_search` & SSRF-safe `fetch_webpage` server                                                 |
+| Multi-Page Web UI   | `web/*.html`, `web/css/*`, `web/js/*`          | Complete | 6 sub-pages, inline active-typing SSE, `< x/y >` branching, message menus, highlight-to-reply quote bar, Fork & Duplicate chat, zero external CDNs                          |
 
 ---
 
@@ -209,7 +209,7 @@ Run directly on the server host (`python -m server.root_ctl <command>`):
 - **Workspaces**: `GET/POST /api/workspaces`, `PATCH/DELETE /api/workspaces/{workspace_id}`
 - **Classrooms**: `GET/POST /api/classrooms`, `POST /api/classrooms/join`, `GET/PATCH/DELETE /api/classrooms/{classroom_id}`, `PATCH /api/classrooms/{id}/workspace`, `POST/PATCH/DELETE /api/classrooms/{id}/members*`, `GET/POST/PATCH/DELETE /api/classrooms/{id}/posts*`, `POST /api/classrooms/{id}/posts/ai-draft`, `GET/POST/PATCH/DELETE /api/classrooms/{id}/attachments*`, `GET/POST/DELETE /api/classrooms/{id}/repositories*`
 - **Repositories**: `GET/POST /api/repositories`, `GET/PATCH/DELETE /api/repositories/{repo_id}`, `POST/DELETE /api/repositories/{repo_id}/permissions*`, `GET/POST/PATCH/DELETE /api/repositories/{repo_id}/attachments*`
-- **Chats, Files, RAG & SSE**: `GET/POST /api/chats`, `GET/PATCH/DELETE /api/chats/{chat_id}`, `GET/POST/DELETE /api/chats/{chat_id}/repositories*`, `GET/POST/DELETE /api/chats/{chat_id}/attachments*`, `POST /api/chats/{chat_id}/stream`, `GET /api/chats/{chat_id}/rag/status`, `POST /api/chats/{chat_id}/rag/ingest`, `POST /api/chats/{chat_id}/compact`, `GET/POST /api/chats/{chat_id}/images*`
+- **Chats, Branching, Files, RAG & SSE**: `GET/POST /api/chats`, `GET/PATCH/DELETE /api/chats/{chat_id}`, `PATCH /api/chats/{chat_id}/branches/select`, `DELETE /api/chats/{chat_id}/messages/{message_id}`, `POST /api/chats/{chat_id}/fork`, `POST /api/chats/{chat_id}/duplicate`, `GET/POST/DELETE /api/chats/{chat_id}/repositories*`, `GET/POST/DELETE /api/chats/{chat_id}/attachments*`, `POST /api/chats/{chat_id}/stream`, `GET /api/chats/{chat_id}/rag/status`, `POST /api/chats/{chat_id}/rag/ingest`, `POST /api/chats/{chat_id}/compact`, `GET/POST /api/chats/{chat_id}/images*`
 - **Providers & MCP**: `GET /api/providers`, `GET /api/models`, `GET /api/specs`, `GET /api/mcp/servers`, `POST /api/mcp/servers/{server_id}/tools/{tool_name}`
 - **Admin (`L1`)**: `GET/POST/PATCH/DELETE /api/admin/users*`, `POST /api/admin/users/{id}/suspend|unsuspend`, `GET/POST/DELETE /api/admin/invites*`, `GET /api/admin/cleanup/deleted-users`, `POST /api/admin/cleanup/purge`, `GET /api/admin/org-settings`, `POST/DELETE /api/admin/config/api-key*`, `POST /api/admin/config/default-provider`, `POST /api/admin/ping-model`, `POST /api/admin/mcp/{server_id}/ping`, `GET /api/admin/audit-logs`
 
@@ -236,13 +236,11 @@ Managed via `.env` and `EnvManager` (`server/config/env_manager.py`):
 
 ## 10. Resolved Caveats & Known Gaps vs. Vision
 
-### Resolved In v0.4.0
-- Re-wired `BackgroundIntelligence.generate_predictive_questions()` into `BackendOrchestrator.process_turn_stream()` (running concurrently with turn-1 auto-title and exposed as clickable suggestion chips in Chat UI).
-- Fixed `IntelligentRouter._semantic_classify(..., use_history=True)` to serialize recent history and accumulate streamed `content_delta` chunks.
-- Fixed scanned-PDF OCR 3-tuple unpacking in `DocumentLoader.parse_pdf_hybrid()` and unified 3-tuple returns in `OCREngine.extract_text()`.
-- Replaced legacy interactive CLI / single-page prototype with multi-page web UI (`/login`, `/suspended`, `/classroom`, `/repositories`, `/research`, `/admin`), custom modal dialogs, Stop/Cancel SSE abort, Markdown/code rendering, and shared index-once `ScopedRAGPool`.
-- Removed redundant legacy JSON `server/storage/` (`ChatStore`) and `SESSIONS_DIR`.
-- Fixed optional local provider behavior so `ollama`/`custom` do not claim configured/default status unless explicitly configured, with HTTP `503` connection guards.
+### Resolved In v0.4.1
+- **Conversation Tree Branching & Interactive Chat UX**: Added `parent_message_id` / `branch_order` / `active_child_id` message trees (`chats.active_root_id`) with automatic legacy linear chat migration, `< x/y >` branch switchers, inline active-typing SSE streaming (removing the pop-up overlay), user menus (`Edit` branching at prompt, `Resend` branching at AI reply, `Copy`, `Delete`), AI menus (`Regenerate`, `Copy`, `Fork Chat` as `"<title> - FORK"`, independent `Delete`), smart leaf-vs-upstream deletion warnings, and stopped-stream `Retry` / `Discard`.
+- **Highlight-to-Reply, Duplicate Chat & Name Collision Protection**: Added floating `Reply` / `Copy` selection pop-up, seamlessly attached off-primary `#reply-context-bar` above the composer (`Earlier, you/the user said: (...)`), `POST /api/chats/{id}/duplicate` cloning full trees, linked repos, attachments on disk & chat RAG DBs, and case-insensitive duplicate chat title detection with `(x)` numbering across manual renames, AI auto-titling, forks, and duplicates.
+- **Sidebar & Reliability Upgrades**: Removed Research auto-open (`openChatInPane(null)`), redesigned Classroom/Research sidebars (pinning workspaces with 3-chat collapse/expand in-place), fixed `.msg-bubble` vertical whitespace and `_smart_title_case()` apostrophe/hyphen handling, fixed loopback Ollama proxy `403` + default localhost auto-check, and fixed Web Search MCP `wt-wt` DNS/stalls with `us-en` + cascade fallback (`yahoo` -> `duckduckgo` -> `bing` -> ...).
+- Re-wired `BackgroundIntelligence.generate_predictive_questions()` into `BackendOrchestrator.process_turn_stream()`, fixed 2-pass router history serialization, and fixed scanned-PDF OCR 3-tuple unpacking.
 
 ### Remaining Gaps vs. Original Vision
 | Feature | Priority | Notes |
@@ -270,9 +268,10 @@ Managed via `.env` and `EnvManager` (`server/config/env_manager.py`):
 - [x] Classroom Mode citation grounding & Exploration/Research Mode
 - [x] Shared index-once `ScopedRAGPool` for Classrooms & Repositories
 
-**Phase 2: Server–Web Platform, RBAC & Initial MCP — Complete (`v0.4.0`)**
+**Phase 2: Server–Web Platform, Branching Chat UX, RBAC & Initial MCP — Complete (`v0.4.1`)**
 - [x] Multi-page Web UI (`/login`, `/suspended`, `/classroom`, `/repositories`, `/research`, `/admin`)
 - [x] 4-tier RBAC (`L0` Root CLI through `L3` Member), invites, suspend, non-destructive delete + purge, unified audit logs
+- [x] User registration approval workflow via Web Admin and Root CLI
 - [x] Optional server-side providers, HTTP `503` offline guards, Stop/Cancel SSE, Markdown + Copy code blocks
 - [x] Web Search MCP (`mcp` 2.x stdio `web_search` + SSRF-safe `fetch_webpage`)
 

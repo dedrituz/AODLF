@@ -214,6 +214,82 @@ export function showConfirmModal({ title, message, confirmLabel = "Confirm", dan
   });
 }
 
+export function showDuplicateNameModal({ attemptedName, suggestedName }) {
+  return new Promise((resolve) => {
+    const backdrop = document.createElement("div");
+    backdrop.className = "modal-backdrop";
+    backdrop.innerHTML = `
+      <div class="modal-dialog" role="dialog" aria-modal="true">
+        <div class="modal-header">
+          <h3>Duplicate Chat Name</h3>
+          <button type="button" class="icon-btn" data-dup-cancel>✕</button>
+        </div>
+        <p class="small" style="margin:0 0 8px;">
+          A conversation named <strong>${esc(attemptedName)}</strong> already exists.
+        </p>
+        <p class="small muted" style="margin:0;">
+          Choose <strong>Rename</strong> to enter another name, or <strong>Continue</strong> to save it as <strong>${esc(suggestedName)}</strong>.
+        </p>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-secondary btn-sm" data-dup-cancel>Cancel</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-dup-rename>Rename</button>
+          <button type="button" class="btn btn-primary btn-sm" data-dup-continue>Continue (${esc(suggestedName)})</button>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(backdrop);
+
+    const cleanup = (val) => {
+      backdrop.remove();
+      resolve(val);
+    };
+    backdrop.querySelectorAll("[data-dup-cancel]").forEach((b) => b.addEventListener("click", () => cleanup(null)));
+    backdrop.querySelector("[data-dup-rename]").addEventListener("click", () => cleanup("rename"));
+    backdrop.querySelector("[data-dup-continue]").addEventListener("click", () => cleanup("continue"));
+    backdrop.addEventListener("click", (e) => {
+      if (e.target === backdrop) cleanup(null);
+    });
+  });
+}
+
+export async function renameChatWithDuplicatePrompt(chatId, initialTitle) {
+  let candidate = initialTitle || "";
+  while (true) {
+    const res = await showFormModal({
+      title: "Rename Chat",
+      submitLabel: "Save",
+      fields: [{ name: "title", label: "Chat Title", value: candidate, required: true }],
+    });
+    if (!res || !res.title.trim()) return null;
+    const attempted = res.title.trim();
+    try {
+      return await apiFetch(`/api/chats/${encodeURIComponent(chatId)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ title: attempted }),
+      });
+    } catch (err) {
+      const detailObj = err && err.payload && typeof err.payload.detail === "object" ? err.payload.detail : null;
+      if (err && err.status === 409 && detailObj && detailObj.code === "DUPLICATE_CHAT_TITLE") {
+        const choice = await showDuplicateNameModal({
+          attemptedName: attempted,
+          suggestedName: detailObj.suggested_title || `${attempted} (2)`,
+        });
+        if (choice === "rename") {
+          candidate = attempted;
+          continue;
+        }
+        if (choice === "continue") {
+          return await apiFetch(`/api/chats/${encodeURIComponent(chatId)}`, {
+            method: "PATCH",
+            body: JSON.stringify({ title: attempted, resolve_duplicate: "auto" }),
+          });
+        }
+      }
+      return null;
+    }
+  }
+}
+
 export function renderTopbar(activeNav, user, org) {
   const headerEl = document.getElementById("app-topbar");
   const bannerEl = document.getElementById("monitoring-banner");

@@ -1,6 +1,6 @@
 # AODLF — Automated Open-Domain Learning Framework
 
-> **v0.4.0** · Python · FastAPI · Multi-Page Web UI · Hybrid RAG · MCP · Multi-Provider AI Server
+> **v0.4.1** · Python · FastAPI · Multi-Page Web UI · Hybrid RAG · MCP · Multi-Provider AI Server
 
 An organization-scoped, server-hosted AI learning and research platform. All inference connections, document processing, RAG indexing, RBAC authentication, and MCP tool execution run strictly server-side, exposed through a localhost/Tailscale FastAPI backend, a multi-page vanilla web interface, and a server-only Level 0 Root control CLI.
 
@@ -12,7 +12,7 @@ AODLF combines strict curriculum-grounded study (**Classroom Mode**) with open-d
 
 - **Classroom Mode** — Workspaces, moderated Classrooms, Main Channel announcements (with AI drafting), visible/hidden resource controls, and shared **Repositories** indexed once per scope and citation-grounded for students.
 - **Research Mode** — Persistent personal conversations augmented with uploaded files, linked Repositories, episodic RAG recall, and optional live **Web Search MCP** grounding.
-- **Strictly Server-Side Connections** — Browsers never talk directly to Ollama or cloud model APIs. Local providers (`ollama`, `custom`) are optional and remain disabled until an admin configures a server-reachable URL, and chats return clear HTTP `503` guidance if no provider is configured or reachable.
+- **Strictly Server-Side Connections** — Browsers never talk directly to Ollama or cloud model APIs. Local Ollama (`http://localhost:11434`) auto-checks by default (with loopback proxy bypass) unless explicitly disabled in Admin Settings, `custom` endpoints stay disabled until configured, and chats return clear HTTP `503` guidance if no provider is configured or reachable.
 
 ---
 
@@ -27,7 +27,7 @@ AODLF combines strict curriculum-grounded study (**Classroom Mode**) with open-d
   - Deleting a user preserves server data by default; admins/root can permanently purge retained chats, personal repositories, workspaces, and RAG/upload files in a separate explicit step.
 - **Multi-Page Web UI (Zero External CDNs)**
   - Dedicated pages: `/login`, `/suspended`, `/classroom`, `/repositories`, `/research`, `/admin` (with `/` redirecting to `/classroom`, or `/?invite=...` to `/login?invite=...`).
-  - Clean in-page modals (`showFormModal`, `showConfirmModal`), left-sidebar ordering (`Recent Conversations`, workspace-grouped Classrooms/Chats, and unassigned items below), file-picker uploads (`<input type="file">`), provider status badges, **■ Stop** / abort SSE streaming, safe Markdown & code-block Copy rendering (`renderMarkdownSafe`), and turn-end predictive follow-up chips.
+  - Clean in-page modals (`showFormModal`, `showConfirmModal`, `showDuplicateNameModal`), Mode-tailored left sidebar (headerless recent chats + expandable classroom dropdowns in Classroom Mode; pinned top workspaces with 3-chat collapse/expand in-place above unassigned chats in Research Mode), inline active-typing SSE streaming, `< x/y >` conversation branching, message action menus (Edit, Resend, Regenerate, Copy, Fork Chat, Recursive Delete), highlight-to-reply quote bar, full chat duplication, and duplicate-name collision checks.
 - **Classrooms, Repositories & Index-Once `ScopedRAGPool`**
   - Classroom and Repository attachments are chunked and embedded **once** into isolated scope SQLite stores (`data/rag_classrooms/*.db`, `data/rag_repos/*.db`) and shared across linked chats via `extra_rag_contexts`, filtering by `visible` / `hidden` status and user permissions (`owner` / `edit` / `view`).
   - Member-created (`L3`) non-org Repositories are blocked (`403`) from being linked into another user's classroom while remaining usable in the member's own chats and member-created classrooms.
@@ -37,6 +37,8 @@ AODLF combines strict curriculum-grounded study (**Classroom Mode**) with open-d
   - Per-chat persistent Hybrid RAG (`Dense Cosine + Okapi BM25 + RRF`) with structure-aware chunking (`SmartChunker`), cumulative context compaction + Episodic RAG archival, and dynamic `ImageRegistry` OCR/Vision promotion.
 - **Web Search MCP (`mcp` 2.x stdio)**
   - Extensible `MCPClientManager` running [web_search_server.py](server/mcp/servers/web_search_server.py) over stdio with two tools: `web_search` (DuckDuckGo via `ddgs`) and SSRF-hardened `fetch_webpage` (blocking localhost/private/link-local IPs). Toggleable per composer turn (`🌐 Web Search: On/Off`) with persisted `Web Sources` citations.
+- **Declarative Tailscale Funneling**
+	- Server manages background proxy lifecycle via configuration in .env, ensuring automatic cleanup on shutdown.
 
 ---
 
@@ -102,6 +104,7 @@ Open `http://127.0.0.1:8000` in your browser (sign in at `/login`; Swagger API d
 | `create-user` | Create a user at access level `1`, `2`, or `3` |
 | `invite` | Generate a direct invite token & `/login?invite=...` URL |
 | `set-level` | Change a user's access level (`1`, `2`, or `3`) |
+| `approve-user` | Approve pending users (status `'pending'` $\rightarrow$ `'active'`) |
 | `suspend` | Suspend an account without deleting stored data |
 | `unsuspend` | Reactivate a suspended account |
 | `delete-user` | Delete an account (`--purge-data` optional; data preserved by default) |
@@ -112,13 +115,13 @@ Open `http://127.0.0.1:8000` in your browser (sign in at `/login`; Swagger API d
 
 ---
 
-## Server Pages & Key API Endpoints (`v0.4.0`)
+## Server Pages & Key API Endpoints (`v0.4.1`)
 
 - **Web Pages**: `/` (`302` redirect), `/login`, `/suspended`, `/classroom`, `/repositories`, `/research`, `/admin`
-- **Health & Auth**: `/health` (`{"status": "online", "framework": "AODLF", "version": "0.4.0"}`), `/api/auth/org`, `/api/auth/invite/{token}`, `/api/auth/register`, `/api/auth/login`, `/api/auth/me`, `/api/auth/logout`
+- **Health & Auth**: `/health` (`{"status": "online", "framework": "AODLF", "version": "0.4.1"}`), `/api/auth/org`, `/api/auth/invite/{token}`, `/api/auth/register`, `/api/auth/login`, `/api/auth/me`, `/api/auth/logout`
 - **Workspaces & Classrooms**: `/api/workspaces/*`, `/api/classrooms/*` (join by code, members, posts + AI draft, visible/hidden attachments, linked repositories)
 - **Repositories**: `/api/repositories/*` (CRUD, `owner`/`edit`/`view` ACLs, visible/hidden attachments)
-- **Chats, RAG & Streaming**: `/api/chats/*`, `/api/chats/{id}/repositories`, `/api/chats/{id}/attachments`, `/api/chats/{id}/rag/status`, `/api/chats/{id}/rag/ingest`, `/api/chats/{id}/compact`, `/api/chats/{id}/images`, `POST /api/chats/{id}/stream` (6-event SSE with disconnect cancellation + optional `enable_web_search`)
+- **Chats, Branching, RAG & Streaming**: `/api/chats/*`, `PATCH /api/chats/{id}/branches/select`, `DELETE /api/chats/{id}/messages/{mid}`, `POST /api/chats/{id}/fork`, `POST /api/chats/{id}/duplicate`, `/api/chats/{id}/repositories`, `/api/chats/{id}/attachments`, `/api/chats/{id}/rag/status`, `/api/chats/{id}/rag/ingest`, `/api/chats/{id}/compact`, `/api/chats/{id}/images`, `POST /api/chats/{id}/stream` (6-event SSE with disconnect cancellation, branching turns, & Admin-gated native MCP tool calling)
 - **Providers & Models**: `GET /api/providers`, `GET /api/models`, `GET /api/specs`
 - **MCP**: `GET /api/mcp/servers`, `POST /api/mcp/servers/{server_id}/tools/{tool_name}`, `POST /api/admin/mcp/{server_id}/ping`
 - **Admin**: `/api/admin/users/*`, `/api/admin/invites/*`, `/api/admin/cleanup/*`, `/api/admin/org-settings`, `POST/DELETE /api/admin/config/api-key`, `POST /api/admin/config/default-provider`, `POST /api/admin/ping-model`, `GET /api/admin/audit-logs`
@@ -136,7 +139,7 @@ AODLF_PORT="8000"
 # Default provider (optional: auto-selects first connected if unset)
 # DEFAULT_PROVIDER="openai"
 
-# Local providers (optional — disabled unless URL is explicitly set)
+# Local providers (Ollama auto-checks localhost:11434 unless set to "disabled"; Custom stays disabled until set)
 # OLLAMA_BASE_URL="http://localhost:11434"
 # CUSTOM_ENDPOINT_URL="http://localhost:8080/v1"
 
@@ -161,19 +164,19 @@ Providers, API keys, and `DEFAULT_PROVIDER` can also be updated or disabled live
 
 ## Project Status
 
-### Implemented in v0.4.0
+### Implemented in v0.4.1
+- Tree-structured chat branching under one parent conversation (`parent_message_id`, `branch_order`, `active_child_id`) with `< x/y >` branch switchers, inline Edit/Resend/Regenerate/Copy/Fork Chat (`"<old title> - FORK"`), and recursive downward subtree deletion with downstream warnings.
+- Inline active-typing streaming inside `#chat-messages`, highlight-to-reply/copy pop-up with off-primary attached quote bar (`Earlier, you/the user said: (...)`), full chat duplication (`POST /api/chats/{id}/duplicate`), and chat-wide duplicate title collision protection (`(x)` numbering).
 - Multi-user Server–Web architecture with SQLite persistence (`data/aodlf.db`), JWT auth, 4-tier RBAC, invites, suspension lockscreen, non-destructive delete + explicit purge, and unified `web` + `root_cli` audit logs.
-- Multi-page web UI (`/login`, `/suspended`, `/classroom`, `/repositories`, `/research`, `/admin`) with custom modal dialogs, Markdown/code Copy rendering, **■ Stop** SSE abort, predictive suggestions, and zero external CDN assets.
-- Workspaces, Classrooms, and Repositories sharing a single index-once `ScopedRAGPool` per classroom/repository with `visible`/`hidden` resource controls.
-- Fixed OCR 3-tuple handling, 2-pass router history serialization & chunked classification, predictive follow-up generation, optional server-side local providers (`ollama`/`custom`), and offline `503` connection guards.
-- Web Search MCP (`mcp` 2.x stdio `MCPClientManager` + DuckDuckGo search + SSRF-safe webpage fetcher).
+- Workspaces, Classrooms, and Repositories sharing a single index-once `ScopedRAGPool`, updated sidebar navigation (no Research auto-open; expandable classroom & 3-chat workspace drawers), Admin MCP Tools control panel, loopback Ollama auto-detection with proxy bypass, and cascade Web Search MCP.
+- Declarative Tailscale Funneling (Hybrid Control): CLI updates desired state in` .env`; server automatically starts the background proxy on startup and cleans it up via` atexit `on shutdown.`
 
 ### Planned Next
 - Additional MCP servers (GitHub, StackOverflow, arXiv / scholarly databases) plugged into `MCPClientManager`.
 - Learning Workspaces: Practice Workspace (quizzes, flashcards), personal Vault / revision notes, and progress tracking.
 - End-to-end live model verification, visual polish pass, optional Electron wrapper, and TLS/domain deployment hardening.
 
-For complete module details and design notes, see [`implementation_tracker.md`](implementation_tracker.md).
+For complete module details and design notes, see [`IMPLEMENTATION_TRACKER.md`](IMPLEMENTATION_TRACKER.md).
 
 ---
 

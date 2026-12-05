@@ -33,6 +33,7 @@
         <div id="no-chat-selected" class="empty-state">
           <h2 id="empty-state-title">No Research Chat Selected</h2>
           <p id="empty-state-desc" class="muted">Create or select a Research chat from the left sidebar for open-domain inquiry.</p>
+          <button type="button" id="empty-new-chat-btn" class="btn btn-primary" style="margin-top:12px;">+ New Research Chat</button>
         </div>
 
         <div id="active-chat-container" class="chat-container hidden">
@@ -40,6 +41,8 @@
             <div class="chat-title-group">
               <button type="button" id="chat-back-btn" class="btn btn-secondary btn-sm hidden">← Back</button>
               <h2 id="active-chat-title">New Research Chat</h2>
+              <button type="button" id="chat-rename-btn" class="icon-btn" title="Rename Chat">✎</button>
+              <button type="button" id="chat-duplicate-btn" class="icon-btn" title="Duplicate Chat">⧉</button>
               <span id="active-chat-mode-badge" class="pill pill-research">Research</span>
             </div>
             <div class="chat-controls">
@@ -63,7 +66,6 @@
           <div id="chat-repos-bar" class="repo-bar hidden"></div>
           <div id="chat-attachments-bar" class="attachments-bar hidden"></div>
           <div id="chat-messages" class="chat-messages"></div>
-          <div id="chat-stream-area" class="stream-area hidden"></div>
 
           <form id="chat-composer" class="chat-composer">
             <input
@@ -79,11 +81,14 @@
               <span id="staged-attachment-chip" class="staged-chip hidden"></span>
             </div>
             <div class="prompt-row">
-              <textarea
-                id="chat-prompt-input"
-                rows="2"
-                placeholder="Ask a research question... (Enter to send, Shift+Enter for newline)"
-              ></textarea>
+              <div class="prompt-field-box" id="prompt-field-box">
+                <div id="reply-context-bar" class="reply-context-bar hidden"></div>
+                <textarea
+                  id="chat-prompt-input"
+                  rows="2"
+                  placeholder="Ask a research question... (Enter to send, Shift+Enter for newline)"
+                ></textarea>
+              </div>
               <button type="button" id="chat-stop-btn" class="btn btn-danger hidden">■ Stop</button>
               <button type="submit" id="chat-send-btn" class="btn btn-primary">Send</button>
             </div>

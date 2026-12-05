@@ -1,5 +1,5 @@
 ﻿"""
-Enhanced Tiered Complexity Router with Semantic Classification (v0.4.0).
+Enhanced Tiered Complexity Router with Semantic Classification (v0.4.1).
 Implements Heuristic (Tier 1), Semantic Classifier (Tier 2), and Context-Aware Re-classification.
 """
 

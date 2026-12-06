@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>My Profile — AODLF</title>
+  <script>(function(){try{var t=localStorage.getItem("aodlf_theme");if(t!=="light"&&t!=="dark"){t=window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";}document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+  <link rel="stylesheet" href="/static/css/app.css?v=0.4.2" />
+</head>
+<body>
+  <section class="app-shell">
+    <header id="app-topbar" class="topbar"></header>
+    <div id="monitoring-banner" class="monitoring-bar"></div>
+
+    <main class="repos-layout">
+      <div id="me-status-banner" class="hidden"></div>
+
+      <div class="card" style="max-width: 720px; margin: 16px auto;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:16px;">
+          <div>
+            <h2 style="margin:0;">Account Profile</h2>
+            <p class="small muted" style="margin:4px 0 0;">Organization membership, access tier, and activation status.</p>
+          </div>
+          <span id="me-status-pill" class="pill">—</span>
+        </div>
+
+        <div id="me-details-grid" style="display:grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap:12px; margin-bottom:20px;">
+          <div>
+            <div class="small muted">Display Name</div>
+            <strong id="me-display-name">—</strong>
+          </div>
+          <div>
+            <div class="small muted">Email</div>
+            <strong id="me-email">—</strong>
+          </div>
+          <div>
+            <div class="small muted">Role &amp; Access Level</div>
+            <strong id="me-role">—</strong>
+          </div>
+          <div>
+            <div class="small muted">Organization</div>
+            <strong id="me-org-name">—</strong>
+          </div>
+          <div>
+            <div class="small muted">User ID</div>
+            <code id="me-user-id" class="small">—</code>
+          </div>
+          <div>
+            <div class="small muted">Created At</div>
+            <span id="me-created-at" class="small">—</span>
+          </div>
+        </div>
+
+        <div id="me-actions" style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;"></div>
+      </div>
+    </main>
+  </section>
+  <script type="module" src="/static/js/page-me.js?v=0.4.2"></script>
+</body>
+</html>

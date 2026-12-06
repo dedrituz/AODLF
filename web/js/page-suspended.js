@@ -1,4 +1,9 @@
 import { readSuspendedDetail } from "./api.js";
+import { formatDisplayDate } from "./shell.js";
+import { initTheme, mountFloatingThemeToggle } from "./theme.js";
+
+initTheme();
+mountFloatingThemeToggle();
 
 const detail = readSuspendedDetail();
 if (detail) {
@@ -7,5 +12,5 @@ if (detail) {
   document.getElementById("suspended-reason").textContent =
     detail.reason || "Suspended by an administrator.";
   document.getElementById("suspended-at").textContent =
-    detail.suspended_at || "—";
+    formatDisplayDate(detail.suspended_at);
 }

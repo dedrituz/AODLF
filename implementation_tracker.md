@@ -1,7 +1,7 @@
 # AODLF Implementation Tracker
 
-> **Last Updated:** 04 December 2026, 07:35 IST
-> **Version:** v0.4.1
+> **Last Updated:** 06 December 2026
+> **Version:** v0.4.2
 > **Purpose:** Authoritative reference document for the current state of implementation. Intended for developer reference, agent context, and future modification anchoring. Complements `README.md`.
 
 ---
@@ -30,7 +30,7 @@ AODLF (Automated Open-Domain Learning Framework) is a server-hosted, multi-user 
 - **Classroom Mode** — Course-scoped AI assistance grounded strictly in uploaded classroom materials and linked repositories, paired with Main Channel posts (with optional AI drafting), member moderation, and inline source citations (`[Source: <filename>, <page/section>]`).
 - **Research Mode** — Open-domain inquiry persisted per user and workspace, augmented with direct file uploads, linked Repositories, episodic RAG recall, and optional **Web Search MCP** grounding.
 
-**Architectural Pillars (v0.4.1):**
+**Architectural Pillars (v0.4.2):**
 - **Single Server-Side Software**: Browsers connect over localhost/Tailscale (`127.0.0.1` by default) via REST + SSE to FastAPI; all LLM APIs, local model endpoints, RAG indexing, RBAC auth, and MCP stdio subprocesses remain strictly server-side.
 - **4-Tier RBAC + Root CLI Control**: `Root (L0)` CLI-only -> `Admin (L1)` -> `Teacher/Lead (L2)` -> `Student/Member (L3)`, with invites, suspension lockscreen, non-destructive deletion + explicit purge, and unified `web` + `root_cli` audit logging.
 - **Classrooms, Repositories & Index-Once `ScopedRAGPool`**: Shared classroom/repository materials are chunked and embedded once into scope SQLite stores (`data/rag_classrooms/*.db`, `data/rag_repos/*.db`) and queried at inference time with per-user visibility filtering (`visible` / `hidden`).
@@ -45,12 +45,16 @@ AODLF (Automated Open-Domain Learning Framework) is a server-hosted, multi-user 
 
 ```text
 AODLF/
-├── main.py                                  # Server entrypoint (FastAPI + Uvicorn; localhost/Tailscale bind)
-├── run.bat / run.sh                         # Platform quick-launch scripts
+├── main.py                                  # Server entrypoint & lifecycle actions (start, -d/--detach, stop, status, restart, logs)
+├── pyproject.toml                           # Editable packaging & global CLI scripts (`aodlf`, `aodlf-stop`)
+├── run.bat / run.sh                         # Platform quick-launch scripts (supports `--detach`)
+├── stop.bat / stop.sh                       # Platform quick-stop scripts
 ├── requirements.txt                         # Python dependencies
 ├── .env                                     # API keys, endpoints, default provider, SMTP & host config (gitignored)
-├── data/                                    # Runtime SQLite DBs, uploads, backups & JWT secret (gitignored)
+├── data/                                    # Runtime SQLite DBs, uploads, backups, PID/log state & JWT secret (gitignored)
 │   ├── aodlf.db                             # Main SQLite database (users, org, workspaces, classrooms, repos, chats, audit)
+│   ├── server.pid.json                      # Active server PID/port/create_time lock record
+│   ├── server.log                           # Detached background server stdout/stderr log
 │   ├── backups/                             # Database backup snapshots (`root_ctl backup-db`)
 │   ├── uploads/                             # Uploaded files scoped by classroom / repository / chat
 │   ├── rag_chats/                           # Per-chat persistent HybridVectorStore SQLite DBs
@@ -58,8 +62,9 @@ AODLF/
 │   └── rag_repos/                           # Shared index-once Repository RAG SQLite DBs
 │
 ├── server/
-│   ├── __init__.py                          # Version declaration (__version__ = "0.4.1")
-│   ├── root_ctl.py                          # Level 0 Root Admin CLI (13 subcommands via argparse + Rich)
+│   ├── __init__.py                          # Version declaration (__version__ = "0.4.2")
+│   ├── cli.py                               # Global CLI entrypoints (`aodlf`, `aodlf-stop`)
+│   ├── root_ctl.py                          # Level 0 Root Admin CLI (including `server` lifecycle subcommand)
 │   ├── api/
 │   │   ├── routes.py                        # FastAPI app factory, REST + SSE routes, ChatOrchestratorPool, ScopedRAGPool
 │   │   └── sse_handler.py                   # SSE wire-format serializer for StreamChunk events
@@ -73,7 +78,8 @@ AODLF/
 │   ├── core/
 │   │   ├── orchestrator.py                  # BackendOrchestrator: 9-stage multimodal/RAG/delegation SSE pipeline
 │   │   ├── context_manager.py               # Working memory, cumulative compaction, episodic recall, image projection
-│   │   └── background_tasks.py              # Concurrent auto-title (turn 1) & predictive follow-up suggestions
+│   │   ├── background_tasks.py              # Concurrent auto-title (turn 1) & predictive follow-up suggestions
+│   │   └── process_manager.py               # Detached server startup, PID/create_time verification & clean shutdown
 │   ├── db/
 │   │   └── database.py                      # SQLite WAL database manager (users, invites, classrooms, repos, chats, audit)
 │   ├── mcp/
@@ -96,16 +102,18 @@ AODLF/
 │   │   ├── chunker.py                       # SmartChunker & DocumentOverview (PDF pages, Markdown headers, code symbols)
 │   │   ├── embedder.py                      # 3-tier EmbeddingEngine (Ollama -> OpenAI -> 512-d local N-gram hash)
 │   │   ├── engine.py                        # RAGEngine coordinator with allowed_doc_ids / exclude_doc_ids filtering
-│   │   └── vector_store.py                  # HybridVectorStore (SQLite + NumPy Dense Cosine + Okapi BM25 + RRF)
+│   │   └── vector_store.py                  # HybridVectorStore (ChromaDB + NumPy Dense Cosine + Okapi BM25 + RRF)
 │   └── routing/
 │       ├── hierarchy.py                     # Acyclic DAG delegation controller & directive interceptor
-│       ├── router.py                        # Heuristic + 2-pass chunked semantic classifier with history forwarding
+│       ├── router.py                        # IntelligentRouter with SemanticRouterService & confidence fallback
+│       ├── semantic_router.py               # In-process embedding-based intent classifier (5 intents + calibration)
 │       ├── smart_assignment.py              # Capability-filtered, memory-budgeted tier assignment
 │       └── system_scanner.py                # Hardware spec scanner (CPU, RAM, GPU/VRAM)
 │
 └── web/                                     # Multi-page zero-CDN vanilla HTML/CSS/ES-Module UI
     ├── css/app.css                          # Shared layout, modals, code blocks, Markdown, tables & status pills
     ├── login.html                           # Authentication & invite redemption (/login)
+    ├── me.html                              # User profile & pending-approval gate (/me)
     ├── suspended.html                       # Suspension notice screen (/suspended)
     ├── classroom.html                       # Classroom Hub, channel posts/resources/repos/members & chat (/classroom)
     ├── repositories.html                    # Shared resource repositories CRUD & ACL management (/repositories)
@@ -129,7 +137,7 @@ AODLF/
 | Module              | File(s)                                        | Status   | Responsibility                                                                                                                                                              |
 | ------------------- | ---------------------------------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Server Entry        | `main.py`, `run.bat`, `run.sh`                 | Complete | Uvicorn launcher bound to `127.0.0.1` / `AODLF_HOST:AODLF_PORT` with automatic Tailscale Funnel lifecycle management (start on boot, stop on shutdown).                     |
-| Version             | `server/__init__.py`                           | Complete | `__version__ = "0.4.1"` synced across FastAPI & `/health`                                                                                                                   |
+| Version             | `server/__init__.py`                           | Complete | `__version__ = "0.4.2"` synced across FastAPI & `/health`                                                                                                                   |
 | Root CLI            | `server/root_ctl.py`                           | Complete | Level 0 Root operations (`init-org`, user lifecycle, purge, ping, audit, SQLite backup)                                                                                     |
 | Database            | `server/db/database.py`                        | Complete | Thread-safe WAL SQLite store for org, users, invites, workspaces, classrooms, repos, tree-branched chats/messages, attachments, MCP settings, audit logs                    |
 | Auth & Security     | `server/auth/*.py`                             | Complete | PBKDF2 hashing, JWT tokens, suspension & RBAC dependencies, SMTP/console notifications                                                                                      |
@@ -204,7 +212,7 @@ Run directly on the server host (`python -m server.root_ctl <command>`):
 
 ## 7. API Endpoints & Web Routes
 
-- **Web Pages**: `/` (`302` redirect), `/login`, `/suspended`, `/classroom`, `/research`, `/repositories`, `/admin`, `/health`
+- **Web Pages**: `/` (`302` redirect), `/login`, `/me`, `/suspended`, `/classroom`, `/research`, `/repositories`, `/admin`, `/health`
 - **Auth**: `GET /api/auth/org`, `GET /api/auth/invite/{token}`, `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/auth/me`, `POST /api/auth/logout`
 - **Workspaces**: `GET/POST /api/workspaces`, `PATCH/DELETE /api/workspaces/{workspace_id}`
 - **Classrooms**: `GET/POST /api/classrooms`, `POST /api/classrooms/join`, `GET/PATCH/DELETE /api/classrooms/{classroom_id}`, `PATCH /api/classrooms/{id}/workspace`, `POST/PATCH/DELETE /api/classrooms/{id}/members*`, `GET/POST/PATCH/DELETE /api/classrooms/{id}/posts*`, `POST /api/classrooms/{id}/posts/ai-draft`, `GET/POST/PATCH/DELETE /api/classrooms/{id}/attachments*`, `GET/POST/DELETE /api/classrooms/{id}/repositories*`
@@ -235,6 +243,12 @@ Managed via `.env` and `EnvManager` (`server/config/env_manager.py`):
 ---
 
 ## 10. Resolved Caveats & Known Gaps vs. Vision
+
+### Resolved In v0.4.2
+- **Phase 1 — ChromaDB Vector Store Migration**: Migrated `HybridVectorStore` (`server/rag/vector_store.py`) from SQLite to `chromadb.PersistentClient` with `BM25Okapi` hybrid ranking and `include=["documents", "metadatas", "embeddings"]` retrieval.
+- **Phase 2 — In-Process Semantic Router & Confidence-Based Fallback**: Added `SemanticRouterService` (`server/routing/semantic_router.py`) classifying intents (`casual_chat`, `classroom_rag`, `deep_research`, `code_reasoning`, `multimodal_vision`) via `EmbeddingEngine`, with an explicit **Guaranteed Fallback Path** (`confidence < ROUTER_CONFIDENCE_THRESHOLD`) that defaults to the Heavy RAG + Complex pipeline and logs low-confidence events.
+- **Phase 3 — `/me` Profile Page & Pending Status Gating**: Added `/me` (`web/me.html`, `web/js/page-me.js`) and `ACCOUNT_PENDING` (`403`) backend/frontend gating (`get_current_user` vs `get_current_user_allow_pending`), locking `pending` users to `/me` until approved by an administrator.
+- **Detached Server Mode & Global CLI (`aodlf`, `aodlf-stop`)**: Added `server/core/process_manager.py`, `server/cli.py`, `pyproject.toml`, `main.py` lifecycle actions (`-d`/`--detach`, `stop`, `status`, `restart`, `logs`), `stop.bat`/`stop.sh`, and `python -m server.root_ctl server ...` with PID/create_time tracking (`data/server.pid.json`) and clean child-tree termination.
 
 ### Resolved In v0.4.1
 - **Conversation Tree Branching & Interactive Chat UX**: Added `parent_message_id` / `branch_order` / `active_child_id` message trees (`chats.active_root_id`) with automatic legacy linear chat migration, `< x/y >` branch switchers, inline active-typing SSE streaming (removing the pop-up overlay), user menus (`Edit` branching at prompt, `Resend` branching at AI reply, `Copy`, `Delete`), AI menus (`Regenerate`, `Copy`, `Fork Chat` as `"<title> - FORK"`, independent `Delete`), smart leaf-vs-upstream deletion warnings, and stopped-stream `Retry` / `Discard`.

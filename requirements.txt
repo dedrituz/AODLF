@@ -22,3 +22,5 @@ rich
 sse_starlette
 torch
 uvicorn
+chromadb
+rank_bm25

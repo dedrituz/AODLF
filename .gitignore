@@ -19,9 +19,16 @@ data/
 *.db-wal
 *.sqlite
 *.sqlite3
+*.sql
+*.duckdb
 *.log
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
 .DS_Store
 Thumbs.db
+AGENTS.md
+clear_data.bat
+*.egg-info/
+build/
+dist/

@@ -35,6 +35,13 @@ from server.config.settings import (
     SUPPORTED_PROVIDERS,
 )
 from server.db.database import Database
+from server.core.process_manager import (
+    get_server_status,
+    read_server_logs,
+    resolve_bind_defaults,
+    start_detached_server,
+    stop_server,
+)
 from server.providers.manager import ProviderManager
 
 
@@ -604,6 +611,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_funnel = sub.add_parser("funnel", help="Toggle Tailscale Funneling.")
     p_funnel.add_argument("action", choices=["on", "off"], help="Action to perform (on/off).")
 
+    p_srv = sub.add_parser("server", help="Manage the AODLF background/foreground server lifecycle.")
+    p_srv.add_argument("action", choices=["start", "stop", "status", "restart", "logs"], help="Server action.")
+    p_srv.add_argument("-d", "--detach", action="store_true", help="Start/restart in detached background mode.")
+    p_srv.add_argument("--host", type=str, default=None, help="Bind host override.")
+    p_srv.add_argument("--port", type=int, default=None, help="Bind port override.")
+    p_srv.add_argument("--force", action="store_true", help="Force-kill when stopping or restarting.")
+    p_srv.add_argument("-n", "--lines", type=int, default=40, help="Lines to print for `logs`.")
+
     return parser
 
 def cmd_funnel(db: Database, args: argparse.Namespace) -> int:
@@ -621,6 +636,68 @@ def cmd_funnel(db: Database, args: argparse.Namespace) -> int:
     except Exception as e:
         console.print(f"[red]Error updating funnel setting:[/red] {e}")
         return 1
+
+def cmd_server(db: Database, args: argparse.Namespace) -> int:
+    """Manage AODLF server lifecycle from Level 0 Root CLI."""
+    action = args.action
+    if action == "status":
+        st = get_server_status()
+        if st["running"]:
+            console.print(
+                f"[green]RUNNING[/green] ({'detached' if st.get('detached') else 'foreground'}) — "
+                f"PID [bold]{st['pid']}[/bold], URL [cyan]{st['url']}[/cyan]"
+            )
+        else:
+            console.print("[yellow]STOPPED[/yellow]")
+        return 0
+
+    if action == "logs":
+        console.print(read_server_logs(lines=args.lines))
+        return 0
+
+    if action == "stop":
+        ok, msg = stop_server(force=args.force)
+        if ok:
+            _audit(db, action="root_ctl_server_stop", target_type="server", details={"force": args.force, "message": msg})
+            console.print(f"[green]{msg}[/green]")
+            return 0
+        console.print(f"[red]{msg}[/red]")
+        return 1
+
+    def_host, def_port = resolve_bind_defaults()
+    bind_host = args.host or def_host
+    bind_port = args.port if args.port is not None else def_port
+
+    if action == "restart":
+        st = get_server_status()
+        if st["running"]:
+            ok, msg = stop_server(force=args.force)
+            console.print(msg)
+            if not ok:
+                return 1
+        if args.detach:
+            ok, msg, st_new = start_detached_server(host=bind_host, port=bind_port)
+            if ok:
+                _audit(db, action="root_ctl_server_start", target_type="server", details={"detached": True, "port": bind_port})
+                console.print(f"[green]{msg}[/green]")
+                return 0
+            console.print(f"[red]{msg}[/red]")
+            return 1
+        import main as root_main
+        return root_main.main(["start", "--host", bind_host, "--port", str(bind_port)])
+
+    # action == "start"
+    if args.detach:
+        ok, msg, _ = start_detached_server(host=bind_host, port=bind_port)
+        if ok:
+            _audit(db, action="root_ctl_server_start", target_type="server", details={"detached": True, "port": bind_port})
+            console.print(f"[green]{msg}[/green]")
+            return 0
+        console.print(f"[red]{msg}[/red]")
+        return 1
+
+    import main as root_main
+    return root_main.main(["start", "--host", bind_host, "--port", str(bind_port)])
 
 def main(argv: Optional[list] = None) -> int:
     EnvManager().load_env()
@@ -644,6 +721,7 @@ def main(argv: Optional[list] = None) -> int:
         if cmd == "audit-logs": return cmd_audit_logs(db, args)
         if cmd == "backup-db": return cmd_backup_db(db, args)
         if cmd == "funnel": return cmd_funnel(db, args)
+        if cmd == "server": return cmd_server(db, args)
     except Exception as e:
         console.print(f"[red]Error executing {args.command}: {e}[/red]")
         return 1

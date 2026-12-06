@@ -1,5 +1,5 @@
 ﻿"""
-FastAPI REST, SSE, and Web UI Application Routes for the AODLF Server (v0.4.1).
+FastAPI REST, SSE, and Web UI Application Routes for the AODLF Server (v0.4.2).
 """
 
 from contextlib import asynccontextmanager
@@ -23,6 +23,7 @@ from server.api.sse_handler import SSEFormatter
 from server.auth.dependencies import (
     assert_can_manage_target,
     get_current_user,
+    get_current_user_allow_pending,
     require_admin,
 )
 from server.auth.notifier import Notifier
@@ -837,6 +838,10 @@ def create_app(
     async def serve_suspended_page():
         return _serve_page("suspended.html")
 
+    @application.get("/me", include_in_schema=False)
+    async def serve_me_page():
+        return _serve_page("me.html")
+
     @application.get("/classroom", include_in_schema=False)
     @application.get("/classroom/{subpath:path}", include_in_schema=False)
     async def serve_classroom_page(subpath: str = ""):
@@ -1043,12 +1048,12 @@ def create_app(
         }
 
     @application.get("/api/auth/me")
-    async def get_me(user: Dict[str, Any] = Depends(get_current_user)):
+    async def get_me(user: Dict[str, Any] = Depends(get_current_user_allow_pending)):
         org = db.get_org_settings()
         return {"user": sanitize_user(user, org["role_labels"]), "org": org}
 
     @application.post("/api/auth/logout")
-    async def logout_user(user: Dict[str, Any] = Depends(get_current_user)):
+    async def logout_user(user: Dict[str, Any] = Depends(get_current_user_allow_pending)):
         db.bump_token_version(user["id"])
         db.log_audit(
             actor_id=user["id"],

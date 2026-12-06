@@ -4,13 +4,14 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Sign In — AODLF</title>
-  <link rel="stylesheet" href="/static/css/app.css" />
+  <script>(function(){try{var t=localStorage.getItem("aodlf_theme");if(t!=="light"&&t!=="dark"){t=window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";}document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+  <link rel="stylesheet" href="/static/css/app.css?v=0.4.2" />
 </head>
 <body>
   <section class="centered-shell">
     <div class="card auth-card">
       <div class="brand-header">
-        <span class="brand-badge">AODLF v0.4</span>
+        <span class="brand-badge">AODLF v0.4.2</span>
         <h1 id="auth-org-name">AODLF Organization</h1>
         <p class="muted">Sign in to access Classrooms, Repositories, and Research.</p>
       </div>
@@ -58,6 +59,6 @@
       </form>
     </div>
   </section>
-  <script type="module" src="/static/js/page-login.js"></script>
+  <script type="module" src="/static/js/page-login.js?v=0.4.2"></script>
 </body>
 </html>

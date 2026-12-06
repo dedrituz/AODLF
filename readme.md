@@ -1,6 +1,6 @@
 # AODLF — Automated Open-Domain Learning Framework
 
-> **v0.4.1** · Python · FastAPI · Multi-Page Web UI · Hybrid RAG · MCP · Multi-Provider AI Server
+> **v0.4.2** · Python · FastAPI · Multi-Page Web UI · Hybrid RAG (ChromaDB) · MCP · Multi-Provider AI Server
 
 An organization-scoped, server-hosted AI learning and research platform. All inference connections, document processing, RAG indexing, RBAC authentication, and MCP tool execution run strictly server-side, exposed through a localhost/Tailscale FastAPI backend, a multi-page vanilla web interface, and a server-only Level 0 Root control CLI.
 
@@ -78,19 +78,33 @@ python -m server.root_ctl create-admin --email admin@example.com --name "Org Adm
 **Windows:**
 ```bat
 run.bat
+run.bat --detach
+stop.bat
 ```
 
 **Linux / macOS:**
 ```bash
 ./run.sh
+./run.sh --detach
+./stop.sh
 ```
 
-**Or directly with Python:**
+**Or directly with Python / Global CLI (`aodlf` & `aodlf-stop`):**
 ```bash
-python main.py --host 127.0.0.1 --port 8000
+# Local Python entrypoint
+python main.py --host 127.0.0.1 --port 22489
+python main.py --detach
+python main.py stop
+
+# Global CLI (works from any directory after `pip install -e .`)
+aodlf start -d
+aodlf status
+aodlf logs -n 40
+aodlf stop        # or `aodlf-stop`
+aodlf root list-users   # forwards any Root CLI command (`server.root_ctl`)
 ```
 
-Open `http://127.0.0.1:8000` in your browser (sign in at `/login`; Swagger API docs are at `http://127.0.0.1:8000/docs`). Use `--host <tailscale-ip>` or set `AODLF_HOST` to expose over your Tailscale VPN.
+Open `http://127.0.0.1:22489` in your browser (sign in at `/login`; Swagger API docs are at `http://127.0.0.1:22489/docs`). Use `--host <tailscale-ip>` or set `AODLF_HOST` to expose over your Tailscale VPN.
 
 ---
 
@@ -112,13 +126,14 @@ Open `http://127.0.0.1:8000` in your browser (sign in at `/login`; Swagger API d
 | `ping-models` | Ping server providers/models to check availability and latency |
 | `audit-logs` | View recent unified audit log entries (`web` + `root_cli`) |
 | `backup-db` | Create a safe SQLite backup snapshot in `data/backups/` |
+| `server` | Start (`-d`), stop, restart, check status, or tail logs of the AODLF server |
 
 ---
 
-## Server Pages & Key API Endpoints (`v0.4.1`)
+## Server Pages & Key API Endpoints (`v0.4.2`)
 
-- **Web Pages**: `/` (`302` redirect), `/login`, `/suspended`, `/classroom`, `/repositories`, `/research`, `/admin`
-- **Health & Auth**: `/health` (`{"status": "online", "framework": "AODLF", "version": "0.4.1"}`), `/api/auth/org`, `/api/auth/invite/{token}`, `/api/auth/register`, `/api/auth/login`, `/api/auth/me`, `/api/auth/logout`
+- **Web Pages**: `/` (`302` redirect), `/login`, `/me`, `/suspended`, `/classroom`, `/repositories`, `/research`, `/admin`
+- **Health & Auth**: `/health` (`{"status": "online", "framework": "AODLF", "version": "0.4.2"}`), `/api/auth/org`, `/api/auth/invite/{token}`, `/api/auth/register`, `/api/auth/login`, `/api/auth/me`, `/api/auth/logout`
 - **Workspaces & Classrooms**: `/api/workspaces/*`, `/api/classrooms/*` (join by code, members, posts + AI draft, visible/hidden attachments, linked repositories)
 - **Repositories**: `/api/repositories/*` (CRUD, `owner`/`edit`/`view` ACLs, visible/hidden attachments)
 - **Chats, Branching, RAG & Streaming**: `/api/chats/*`, `PATCH /api/chats/{id}/branches/select`, `DELETE /api/chats/{id}/messages/{mid}`, `POST /api/chats/{id}/fork`, `POST /api/chats/{id}/duplicate`, `/api/chats/{id}/repositories`, `/api/chats/{id}/attachments`, `/api/chats/{id}/rag/status`, `/api/chats/{id}/rag/ingest`, `/api/chats/{id}/compact`, `/api/chats/{id}/images`, `POST /api/chats/{id}/stream` (6-event SSE with disconnect cancellation, branching turns, & Admin-gated native MCP tool calling)
@@ -163,6 +178,11 @@ Providers, API keys, and `DEFAULT_PROVIDER` can also be updated or disabled live
 ---
 
 ## Project Status
+
+### Implemented in v0.4.2
+- **Phase 1 — ChromaDB Vector Store**: Migrated `HybridVectorStore` to `chromadb.PersistentClient` + `BM25Okapi` hybrid search (Dense Cosine + Okapi BM25 + RRF).
+- **Phase 2 — In-Process Semantic Router & Guaranteed Fallback**: Added `SemanticRouterService` for embedding-based intent classification (`casual_chat`, `classroom_rag`, `deep_research`, `code_reasoning`, `multimodal_vision`) and a confidence-threshold fallback (`ROUTER_CONFIDENCE_THRESHOLD`) that defaults uncertain prompts to Heavy RAG + Complex tier.
+- **Phase 3 — `/me` Profile & Status-Based Gating**: Added `/me` profile UI and `ACCOUNT_PENDING` gating across FastAPI dependencies and vanilla JS page bootstraps, restricting `pending` accounts to `/me` until approved.
 
 ### Implemented in v0.4.1
 - Tree-structured chat branching under one parent conversation (`parent_message_id`, `branch_order`, `active_child_id`) with `< x/y >` branch switchers, inline Edit/Resend/Regenerate/Copy/Fork Chat (`"<old title> - FORK"`), and recursive downward subtree deletion with downstream warnings.

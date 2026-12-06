@@ -109,7 +109,11 @@ class BackendOrchestrator:
         else:
             self.context_manager.set_learning_mode(self.session_state.learning_mode)
         self.context_manager.set_system_prompt(self.session_state.system_prompt)
-        self.router = IntelligentRouter(tier_assignment=tier_assignment, override_model=override_model)
+        self.router = IntelligentRouter(
+            tier_assignment=tier_assignment,
+            override_model=override_model,
+            embedder=self.rag_engine.embedder,
+        )
 
     def set_learning_mode(self, mode: str) -> str:
         """Switches between open-domain 'exploration' and strict RAG 'classroom' mode."""
@@ -766,14 +770,23 @@ class BackendOrchestrator:
         )
         turn_requires_vision = new_image_needs_vision or visual_followup
 
-        yield StreamChunk(event_type="status", content="Evaluating query complexity & routing...")
+        yield StreamChunk(event_type="status", content="Evaluating query complexity & semantic intent...")
         routing_decision: RoutingDecision = await self.router.route_prompt(
             prompt=clean_query or user_input,
             provider=provider,
             history=self.context_manager.messages,
             has_image=turn_requires_vision,
             requires_vision_model=turn_requires_vision,
+            learning_mode=self.session_state.learning_mode,
         )
+        if routing_decision.fallback_triggered:
+            yield StreamChunk(
+                event_type="status",
+                content=(
+                    f"Low routing confidence ({routing_decision.confidence:.2f}) — "
+                    "activating Guaranteed Fallback Path (Heavy RAG + Complex tier)."
+                ),
+            )
 
         selected_model = routing_decision.selected_model
         target_supports_vision = await provider.model_supports_vision(selected_model)
@@ -925,33 +938,44 @@ class BackendOrchestrator:
                 )
 
         # 6. Hybrid RAG Retrieval (Document RAG + Episodic Conversation Memory)
+        should_run_rag = (
+            routing_decision.use_rag
+            or routing_decision.fallback_triggered
+            or self.session_state.learning_mode == "classroom"
+        )
         rag_doc_contexts: List[AnnotatedContextObject] = []
-        if self.rag_engine.has_documents():
-            rag_doc_contexts = await self.rag_engine.retrieve_document_context(
-                query=clean_query,
-                top_k=RAG_TOP_K_DOC_CHUNKS,
-                exclude_doc_ids=list(inline_doc_ids_this_turn),
-                mode=self.session_state.learning_mode,
-            )
-            if rag_doc_contexts:
-                yield StreamChunk(
-                    event_type="status",
-                    content=f"RAG Retrieval: Selected {len(rag_doc_contexts)} relevant document block(s).",
-                )
-
         episodic_contexts: List[AnnotatedContextObject] = []
-        if self.rag_engine.has_episodic_memory():
-            active_turns = self.context_manager.get_active_turn_indices()
-            episodic_contexts = await self.rag_engine.retrieve_episodic_memory(
-                query=clean_query or user_input,
-                exclude_turn_indices=active_turns,
-                top_k=RAG_TOP_K_EPISODIC,
-            )
-            if episodic_contexts:
-                yield StreamChunk(
-                    event_type="status",
-                    content=f"Memory Recall: Retrieved {len(episodic_contexts)} relevant past turn(s) from episodic RAG.",
+        if should_run_rag:
+            if self.rag_engine.has_documents():
+                rag_doc_contexts = await self.rag_engine.retrieve_document_context(
+                    query=clean_query,
+                    top_k=RAG_TOP_K_DOC_CHUNKS,
+                    exclude_doc_ids=list(inline_doc_ids_this_turn),
+                    mode=self.session_state.learning_mode,
                 )
+                if rag_doc_contexts:
+                    yield StreamChunk(
+                        event_type="status",
+                        content=f"RAG Retrieval: Selected {len(rag_doc_contexts)} relevant document block(s).",
+                    )
+
+            if self.rag_engine.has_episodic_memory():
+                active_turns = self.context_manager.get_active_turn_indices()
+                episodic_contexts = await self.rag_engine.retrieve_episodic_memory(
+                    query=clean_query or user_input,
+                    exclude_turn_indices=active_turns,
+                    top_k=RAG_TOP_K_EPISODIC,
+                )
+                if episodic_contexts:
+                    yield StreamChunk(
+                        event_type="status",
+                        content=f"Memory Recall: Retrieved {len(episodic_contexts)} relevant past turn(s) from episodic RAG.",
+                    )
+        else:
+            yield StreamChunk(
+                event_type="status",
+                content=f"Fast path ({routing_decision.intent}): skipped heavy RAG retrieval.",
+            )
 
         extra_rag = list(extra_rag_contexts or [])
         shared_doc_contexts = [c for c in extra_rag if c.method != "MCP_WEB_SEARCH"]
@@ -1099,6 +1123,10 @@ class BackendOrchestrator:
                     "model": final_model,
                     "initial_tier": routing_decision.tier,
                     "initial_model": selected_model,
+                    "intent": routing_decision.intent,
+                    "fallback_triggered": routing_decision.fallback_triggered,
+                    "use_rag": routing_decision.use_rag,
+                    "route_scores": routing_decision.route_scores,
                     "reason": routing_decision.reason,
                     "confidence": routing_decision.confidence,
                     "supports_vision": final_supports_vision,

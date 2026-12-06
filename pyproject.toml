@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aodlf"
+version = "0.4.2"
+description = "Automated Open-Domain Learning Framework (AODLF) Server & Global CLI"
+requires-python = ">=3.10"
+
+[project.scripts]
+aodlf = "server.cli:main"
+aodlf-stop = "server.cli:stop_main"
+
+[tool.setuptools.packages.find]
+include = ["server*"]

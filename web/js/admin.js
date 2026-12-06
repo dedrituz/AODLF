@@ -84,14 +84,14 @@ export function initAdminModule() {
                            <option value="3" ${u.access_level === 3 ? "selected" : ""}>L3: ${esc(labels["3"])}</option>
                          </select>`}
                   </td>
-                  <td><span class="pill">${esc(u.status)}</span>${u.suspended_reason ? `<div class="small muted">${esc(u.suspended_reason)}</div>` : ""}</td>
+                  <td><span class="pill ${u.status === "active" ? "pill-ok" : u.status === "pending" ? "pill-warn" : u.status === "suspended" ? "pill-err" : ""}">${esc(u.status)}</span>${u.suspended_reason ? `<div class="small muted">${esc(u.suspended_reason)}</div>` : ""}</td>
                   <td>${u.data_purged ? "Yes" : "No"}</td>
                   <td>
                     ${isSelfOrAdmin || isDeleted ? `<span class="muted small">—</span>` : `
                       <div class="row-actions">
                         ${u.status === "active"
                           ? `<button type="button" class="btn btn-secondary btn-sm" data-suspend="${esc(u.id)}" data-susp-email="${esc(u.email)}">Suspend</button>`
-                          : `<button type="button" class="btn btn-primary btn-sm" data-unsuspend="${esc(u.id)}">Unsuspend</button>`}
+                          : `<button type="button" class="btn btn-primary btn-sm" data-unsuspend="${esc(u.id)}">${u.status === "pending" ? "Approve" : "Unsuspend"}</button>`}
                         <label class="small" style="display:flex;align-items:center;gap:4px;">
                           <input type="checkbox" data-purge-chk="${esc(u.id)}" /> purge data
                         </label>
@@ -671,12 +671,12 @@ export function initAdminModule() {
             ${logs.map((l) => `
               <tr>
                 <td>${l.id}</td>
-                <td class="small">${esc((l.timestamp || "").slice(0, 19))}</td>
+                <td class="small audit-nowrap">${esc((l.timestamp || "").slice(0, 19))}</td>
                 <td><span class="pill">${esc(l.source)}</span></td>
-                <td class="small">${esc(l.actor_email || l.actor_id)} (L${esc(l.actor_level)})</td>
-                <td><code>${esc(l.action)}</code></td>
+                <td class="small audit-nowrap">${esc(l.actor_email || l.actor_id)} (L${esc(l.actor_level)})</td>
+                <td class="audit-nowrap"><code>${esc(l.action)}</code></td>
                 <td class="small">${esc(l.target_type || "-")}:${esc(l.target_id || "-")}</td>
-                <td class="small"><code>${esc(JSON.stringify(l.details || {}))}</code></td>
+                <td class="small audit-details-cell"><code>${esc(JSON.stringify(l.details || {}))}</code></td>
               </tr>
             `).join("")}
           </tbody>

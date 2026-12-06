@@ -1,13 +1,18 @@
 ﻿"""
-Enhanced Tiered Complexity Router with Semantic Classification (v0.4.1).
-Implements Heuristic (Tier 1), Semantic Classifier (Tier 2), and Context-Aware Re-classification.
+Enhanced Tiered Complexity Router with Embedding-Based Semantic Routing (v0.4.2).
+Integrates SemanticRouterService for intent classification and an explicit
+Confidence-Based Guaranteed Fallback Path to the Heavy RAG + Complex pipeline.
 """
 
 from dataclasses import dataclass, field
 import re
-from typing import List, Optional, Tuple, Any
-from server.routing.smart_assignment import TierAssignment
+from typing import Dict, List, Optional, Tuple, Any
+
+from server.config.settings import ROUTER_CONFIDENCE_THRESHOLD
 from server.providers.base import BaseProvider, Message, StreamChunk
+from server.rag.embedder import EmbeddingEngine
+from server.routing.semantic_router import SemanticRouterService
+from server.routing.smart_assignment import TierAssignment
 
 @dataclass
 class RoutingDecision:
@@ -18,6 +23,10 @@ class RoutingDecision:
     is_multimodal: bool = False
     semantic_check_performed: bool = True
     needs_more_context: bool = False  # Context-aware re-classification flag
+    intent: str = "deep_research"
+    fallback_triggered: bool = False
+    use_rag: bool = True
+    route_scores: Dict[str, float] = field(default_factory=dict)
 
 class IntelligentRouter:
     """
@@ -49,9 +58,21 @@ class IntelligentRouter:
         "await ", "public static", "void ", "struct ", "impl "
     }
     
-    def __init__(self, tier_assignment: TierAssignment, override_model: Optional[str] = None):
+    def __init__(
+        self,
+        tier_assignment: TierAssignment,
+        override_model: Optional[str] = None,
+        embedder: Optional[EmbeddingEngine] = None,
+        confidence_threshold: float = ROUTER_CONFIDENCE_THRESHOLD,
+        semantic_router: Optional[SemanticRouterService] = None,
+    ):
         self.tier_assignment = tier_assignment
         self.override_model = override_model
+        self.confidence_threshold = confidence_threshold
+        self.semantic_router = semantic_router or SemanticRouterService(
+            embedder=embedder,
+            confidence_threshold=confidence_threshold,
+        )
 
     def set_override_model(self, model_name: Optional[str]) -> None:
         self.override_model = model_name
@@ -63,14 +84,16 @@ class IntelligentRouter:
         self,
         prompt: str,
         provider: BaseProvider,
-        history: List[Message],  # Now accepts history for re-classification
+        history: List[Message],
         classification_model: Optional[str] = None,
         has_image: bool = False,
-        requires_vision_model: bool = False
+        requires_vision_model: bool = False,
+        learning_mode: str = "exploration",
     ) -> RoutingDecision:
         """
-        Routes prompts to the optimal tier. Uses async semantic classification 
-        for ambiguous cases and context-aware re-classification if needed.
+        Routes prompts via manual override, multimodal guard, deterministic code
+        guard, and embedding-based SemanticRouterService with a guaranteed
+        confidence-based fallback to Heavy RAG + Complex tier.
         """
         # 1. Manual User Override
         if self.override_model:
@@ -79,7 +102,10 @@ class IntelligentRouter:
                 selected_model=self.override_model,
                 confidence=1.0,
                 reason=f"Manual user override: {self.override_model}.",
-                is_multimodal=has_image
+                is_multimodal=has_image,
+                intent="override",
+                fallback_triggered=False,
+                use_rag=True,
             )
 
         # 2. Multimodal Path
@@ -95,73 +121,93 @@ class IntelligentRouter:
                 selected_model=target,
                 confidence=0.95,
                 reason=reason,
-                is_multimodal=True
+                is_multimodal=True,
+                intent="multimodal_vision",
+                fallback_triggered=False,
+                use_rag=True,
             )
 
-        prompt_clean = prompt.lower().strip()
-        word_count = len(prompt_clean.split())
-
-        # 3. Tier 1: Rapid Heuristics (Fast Path)
-        simple_matches = [kw for kw in self.SIMPLE_KEYWORDS if kw in prompt_clean]
-        if simple_matches and word_count < 25 and not any(ck in prompt_clean for ck in self.COMPLEXITY_KEYWORDS):
-            return RoutingDecision(
-                tier="basic",
-                selected_model=self.tier_assignment.basic_model,
-                confidence=0.90,
-                reason=f"Heuristic: Simple query ({', '.join(simple_matches[:1])})."
-            )
-
-        code_matches = [cm for cm in self.CODE_MARKERS if cm in prompt_clean]
-        if code_matches or "```" in prompt:
+        # 3. Deterministic Code Block Guard
+        if "```" in (prompt or ""):
             return RoutingDecision(
                 tier="complex",
                 selected_model=self.tier_assignment.complex_model,
                 confidence=0.95,
-                reason=f"Heuristic: Code/Structured syntax detected ({', '.join(code_matches[:1])})."
+                reason="Deterministic guard: Fenced code block detected.",
+                intent="code_reasoning",
+                fallback_triggered=False,
+                use_rag=True,
+                semantic_check_performed=False,
             )
 
-        complex_matches = [kw for kw in self.COMPLEXITY_KEYWORDS if kw in prompt_clean]
-        if complex_matches and word_count > 20:
+        # 4. In-Process Semantic Router (v0.4.2) + Guaranteed Fallback Path
+        sem_res = await self.semantic_router.classify(prompt, history=history)
+
+        if sem_res.below_threshold:
+            fallback_model = self.tier_assignment.complex_model or self.tier_assignment.default_model
             return RoutingDecision(
                 tier="complex",
-                selected_model=self.tier_assignment.complex_model,
-                confidence=0.92,
-                reason=f"Heuristic: High complexity keywords ({', '.join(complex_matches[:1])})."
+                selected_model=fallback_model,
+                confidence=sem_res.confidence,
+                reason=(
+                    f"Confidence fallback ({sem_res.confidence:.2f} < {self.confidence_threshold:.2f}, "
+                    f"top='{sem_res.intent}'): routed to Heavy RAG + Complex tier."
+                ),
+                intent="fallback_heavy_rag",
+                fallback_triggered=True,
+                use_rag=True,
+                route_scores=sem_res.scores,
+                semantic_check_performed=True,
             )
 
-        # 4. Tier 2: Semantic Classification (Intelligence Path)
-        model_to_use = classification_model or self.tier_assignment.basic_model
-        
-        # First Pass: Classify current prompt only
-        is_complex, needs_context = await self._semantic_classify(prompt, provider, model_to_use, use_history=False)
-
-        # If ambiguity/short prompt detected, second pass with history
-        if not is_complex and needs_context and len(history) > 1:
-            is_complex, _ = await self._semantic_classify(
-                prompt,
-                provider,
-                model_to_use,
-                use_history=True,
-                context_msg=prompt,
-                history=history,
-            )
-
-        if is_complex:
-            return RoutingDecision(
-                tier="complex",
-                selected_model=self.tier_assignment.complex_model,
-                confidence=0.98, 
-                reason="Semantic Classification: Model determined this is a complex reasoning task.",
-                semantic_check_performed=True
-            )
-        else:
+        if sem_res.intent == "casual_chat":
             return RoutingDecision(
                 tier="basic",
                 selected_model=self.tier_assignment.basic_model,
-                confidence=0.98,
-                reason="Semantic Classification: Model determined this is a simple task.",
-                semantic_check_performed=True
+                confidence=sem_res.confidence,
+                reason=(
+                    f"Semantic Router: intent='casual_chat' "
+                    f"(confidence={sem_res.confidence:.2f}, model={sem_res.embedding_model})."
+                ),
+                intent="casual_chat",
+                fallback_triggered=False,
+                use_rag=(learning_mode == "classroom"),
+                route_scores=sem_res.scores,
+                semantic_check_performed=True,
             )
+
+        if sem_res.intent == "multimodal_vision":
+            target_tier = "vision" if self.tier_assignment.vision_model else "complex"
+            target_model = self.tier_assignment.vision_model or self.tier_assignment.complex_model
+            return RoutingDecision(
+                tier=target_tier,
+                selected_model=target_model,
+                confidence=sem_res.confidence,
+                reason=(
+                    f"Semantic Router: intent='multimodal_vision' "
+                    f"(confidence={sem_res.confidence:.2f}, model={sem_res.embedding_model})."
+                ),
+                intent="multimodal_vision",
+                fallback_triggered=False,
+                use_rag=True,
+                route_scores=sem_res.scores,
+                semantic_check_performed=True,
+            )
+
+        return RoutingDecision(
+            tier="complex",
+            selected_model=self.tier_assignment.complex_model,
+            confidence=sem_res.confidence,
+            reason=(
+                f"Semantic Router: intent='{sem_res.intent}' "
+                f"(confidence={sem_res.confidence:.2f}, model={sem_res.embedding_model})."
+            ),
+            intent=sem_res.intent,
+            fallback_triggered=False,
+            use_rag=True,
+            route_scores=sem_res.scores,
+            semantic_check_performed=True,
+        )
 
     async def _semantic_classify(
         self,

@@ -1,4 +1,20 @@
 import { apiFetch, getToken, setToken } from "./api.js";
+import { bindThemeToggles, createThemeToggleHtml, initTheme } from "./theme.js";
+
+initTheme();
+
+export function formatDisplayDate(isoStr) {
+  if (!isoStr) return "—";
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return String(isoStr);
+  return d.toLocaleString(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
 
 export function esc(str) {
   return String(str ?? "")
@@ -294,24 +310,34 @@ export function renderTopbar(activeNav, user, org) {
   const headerEl = document.getElementById("app-topbar");
   const bannerEl = document.getElementById("monitoring-banner");
   const isAdmin = Number(user.access_level) === 1;
+  const isPending = user.status === "pending";
 
   if (headerEl) {
+    const navHtml = isPending
+      ? `<a href="/me" class="nav-link ${activeNav === "me" ? "active" : ""}">Profile</a>`
+      : `
+          <a href="/classroom" class="nav-link ${activeNav === "classroom" ? "active" : ""}">Classroom</a>
+          <a href="/repositories" class="nav-link ${activeNav === "repositories" ? "active" : ""}">Repositories</a>
+          <a href="/research" class="nav-link ${activeNav === "research" ? "active" : ""}">Research</a>
+          ${isAdmin ? `<a href="/admin" class="nav-link ${activeNav === "admin" ? "active" : ""}">Admin Settings</a>` : ""}
+        `;
+
     headerEl.innerHTML = `
       <div class="topbar-left">
         <span class="brand-badge">AODLF</span>
         <strong>${esc(org.org_name)}</strong>
         <nav class="main-nav">
-          <a href="/classroom" class="nav-link ${activeNav === "classroom" ? "active" : ""}">Classroom</a>
-          <a href="/repositories" class="nav-link ${activeNav === "repositories" ? "active" : ""}">Repositories</a>
-          <a href="/research" class="nav-link ${activeNav === "research" ? "active" : ""}">Research</a>
-          ${isAdmin ? `<a href="/admin" class="nav-link ${activeNav === "admin" ? "active" : ""}">Admin Settings</a>` : ""}
+          ${navHtml}
         </nav>
       </div>
       <div class="topbar-right">
-        <span class="pill">${esc(user.display_name)} · ${esc(user.role_label || `L${user.access_level}`)} (L${esc(user.access_level)})</span>
+        ${isPending ? `<span class="pill pill-warn">Pending Approval</span>` : ""}
+        ${createThemeToggleHtml()}
+        <a href="/me" class="pill topbar-user-pill ${activeNav === "me" ? "active" : ""}" title="View profile (${esc(user.email || "")})">${esc(user.display_name)} · ${esc(user.role_label || `L${user.access_level}`)} (L${esc(user.access_level)})</a>
         <button type="button" id="logout-btn" class="btn btn-secondary btn-sm">Sign Out</button>
       </div>
     `;
+    bindThemeToggles(headerEl);
     document.getElementById("logout-btn").addEventListener("click", async () => {
       try {
         await apiFetch("/api/auth/logout", { method: "POST" });
@@ -334,6 +360,10 @@ export async function bootstrapAuthenticatedPage(activeNav) {
     return null;
   }
   const me = await apiFetch("/api/auth/me");
+  if (me.user.status === "pending" && activeNav !== "me") {
+    window.location.href = "/me";
+    return null;
+  }
   if (activeNav === "admin" && Number(me.user.access_level) !== 1) {
     window.location.href = "/classroom";
     return null;

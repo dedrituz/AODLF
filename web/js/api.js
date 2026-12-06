@@ -56,6 +56,12 @@ function handleAuthFailure(status, data, skipAuth) {
     }
     return;
   }
+  if (status === 403 && detailObj && detailObj.code === "ACCOUNT_PENDING") {
+    if (window.location.pathname !== "/me") {
+      window.location.href = "/me";
+    }
+    return;
+  }
   if (status === 401 && !skipAuth) {
     setToken(null);
     if (onUnauthorizedHandler) {

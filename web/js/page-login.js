@@ -1,4 +1,8 @@
 import { apiFetch, getToken, saveSuspendedDetail, setToken } from "./api.js";
+import { initTheme, mountFloatingThemeToggle } from "./theme.js";
+
+initTheme();
+mountFloatingThemeToggle();
 
 const loginForm = document.getElementById("login-form");
 const registerForm = document.getElementById("register-form");
@@ -24,6 +28,13 @@ function switchAuthTab(tabName) {
   tabBtns.forEach((b) => b.classList.toggle("active", b.dataset.authTab === tabName));
   loginForm.classList.toggle("hidden", tabName !== "login");
   registerForm.classList.toggle("hidden", tabName !== "register");
+  const subtitle = document.querySelector(".brand-header p.muted");
+  if (subtitle) {
+    subtitle.textContent =
+      tabName === "register"
+        ? "Create an account to join Classrooms, Repositories, and Research."
+        : "Sign in to access Classrooms, Repositories, and Research.";
+  }
 }
 
 tabBtns.forEach((btn) => {
@@ -42,7 +53,7 @@ loginForm.addEventListener("submit", async (e) => {
       body: JSON.stringify({ email, password }),
     });
     setToken(res.access_token);
-    window.location.href = "/classroom";
+    window.location.href = res.user && res.user.status === "pending" ? "/me" : "/classroom";
   } catch (err) {
     const detailObj = err.payload && typeof err.payload.detail === "object" ? err.payload.detail : null;
     if (err.status === 403 && detailObj && detailObj.code === "ACCOUNT_SUSPENDED") {
@@ -68,7 +79,7 @@ registerForm.addEventListener("submit", async (e) => {
       body: JSON.stringify({ email, display_name, password, invite_token }),
     });
     setToken(res.access_token);
-    window.location.href = "/classroom";
+    window.location.href = res.user && res.user.status === "pending" ? "/me" : "/classroom";
   } catch (err) {
     showError(err.message);
   }
@@ -110,8 +121,8 @@ async function bootstrap() {
 
   if (getToken()) {
     try {
-      await apiFetch("/api/auth/me");
-      window.location.href = "/classroom";
+      const me = await apiFetch("/api/auth/me");
+      window.location.href = me.user && me.user.status === "pending" ? "/me" : "/classroom";
     } catch {
       // handled by api.js
     }

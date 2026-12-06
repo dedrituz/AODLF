@@ -1,5 +1,5 @@
 """
-Persistent SQLite database for AODLF Server (v0.4.1).
+Persistent SQLite database for AODLF Server (v0.4.2).
 Stores organization settings, users (levels 0-3), invites, UI workspaces,
 persistent chats/messages, notifications, and append-only audit logs.
 """

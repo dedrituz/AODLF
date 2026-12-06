@@ -108,6 +108,8 @@ DEFAULT_MAX_CONTEXT_TOKENS = 8192
 CONTEXT_COMPACT_THRESHOLD_RATIO = 0.70  # Compact when context hits 70% of limit
 WORKING_MEMORY_KEEP_MESSAGES = 6        # Keep last N verbatim messages during compaction
 TEXT_DENSITY_OCR_THRESHOLD = 0.15       # Text density ratio threshold (>15% -> OCR)
+ROUTER_CONFIDENCE_THRESHOLD = 0.65      # Minimum semantic routing confidence before heavy RAG fallback
+ROUTER_MARGIN_THRESHOLD = 0.05          # Minimum top-1 vs top-2 intent score separation
 DEFAULT_SYSTEM_PROMPT = "do not use markdown in your response."
 
 # RAG & Episodic Memory settings
@@ -149,6 +151,8 @@ INVITE_EXPIRE_DAYS = 7
 DEFAULT_SERVER_HOST = "127.0.0.1"
 DEFAULT_SERVER_PORT = 22489
 TAILSCALE_FUNNEL_KEY = "AODLF_FUNNEL_ENABLED"
+SERVER_PID_PATH = DATA_DIR / "server.pid.json"
+SERVER_LOG_PATH = DATA_DIR / "server.log"
 
 ACCESS_LEVEL_ROOT = 0
 

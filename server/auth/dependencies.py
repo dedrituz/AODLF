@@ -32,11 +32,12 @@ def _extract_bearer_token(authorization: Optional[str]) -> str:
     return parts[1].strip()
 
 
-async def get_current_user(
+async def _authenticate_user(
     request: Request,
-    authorization: Optional[str] = Header(default=None),
+    authorization: Optional[str],
+    allow_pending: bool = False,
 ) -> Dict[str, Any]:
-    """Validates Bearer JWT, rejects Level 0 web access, and enforces immediate suspension lockouts."""
+    """Validates Bearer JWT, rejects Level 0 web access, enforces suspension/pending gating."""
     token = _extract_bearer_token(authorization)
     try:
         payload = decode_access_token(token)
@@ -80,19 +81,41 @@ async def get_current_user(
         )
 
     is_token_mismatch = int(user["token_version"]) != int(payload.get("tv", -1))
-    if user["status"] in ("suspended", "deleted") or (is_token_mismatch and user["status"] != "pending"):
+    if user["status"] == "deleted" or (is_token_mismatch and user["status"] != "pending"):
         raise HTTPException(
-            status_code=403 if user["status"] == "suspended" else 401,
+            status_code=status.HTTP_401_UNAUTHORIZED,
             detail={
-                "code": "ACCOUNT_SUSPENDED" if user["status"] == "suspended" else "INVALID_SESSION",
-                "detail": f"Your account is {user['status'].replace('_', ' ')}.",
-                "reason": user.get("suspended_reason") or None,
-                "suspended_at": user.get("suspended_at"),
-            } if user["status"] != "pending" else {"code": "INVALID_SESSION", "detail": "Token mismatch."},
+                "code": "INVALID_SESSION",
+                "detail": "Your account session is invalid or has been revoked.",
+            },
         )
 
+    if not allow_pending and user["status"] == "pending":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "ACCOUNT_PENDING",
+                "detail": "Your account is pending administrator approval.",
+            },
+        )
 
     return user
+
+
+async def get_current_user_allow_pending(
+    request: Request,
+    authorization: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    """Authenticates active or pending users (for /api/auth/me and /api/auth/logout)."""
+    return await _authenticate_user(request, authorization, allow_pending=True)
+
+
+async def get_current_user(
+    request: Request,
+    authorization: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    """Authenticates active users and blocks pending/suspended/deleted accounts."""
+    return await _authenticate_user(request, authorization, allow_pending=False)
 
 
 async def require_admin(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:

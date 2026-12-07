@@ -21,7 +21,9 @@ if str(current_dir) not in sys.path:
 from server import __version__
 from server.config.settings import SERVER_LOG_PATH
 from server.core.process_manager import (
+    extract_funnel_url,
     get_server_status,
+    query_tailscale_funnel_status,
     read_server_logs,
     remove_pid_record,
     resolve_bind_defaults,
@@ -44,12 +46,38 @@ def _run_server_foreground(host: str, port: int, is_detached_child: bool = False
         return 1
 
     funnel_enabled = os.getenv("AODLF_FUNNEL_ENABLED", "false").lower() == "true"
+    public_url: Optional[str] = None
+    funnel_output: Optional[str] = None
     if funnel_enabled:
         try:
-            subprocess.run(["tailscale", "funnel", "-bg", str(port)], check=True)
-            print(f"[Tailscale] Funnel started in background on port {port}")
+            res = subprocess.run(
+                ["tailscale", "funnel", "-bg", str(port)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            captured = "\n".join(part.strip() for part in (res.stdout, res.stderr) if part and part.strip())
+            if captured:
+                funnel_output = captured
+                print(captured, flush=True)
+            public_url = extract_funnel_url(captured)
+            if not public_url:
+                queried_url, queried_out = query_tailscale_funnel_status()
+                public_url = queried_url
+                if queried_out and not funnel_output:
+                    funnel_output = queried_out
+                    print(queried_out, flush=True)
+            if public_url:
+                print(f"[Tailscale] Funnel active on port {port} -> {public_url}", flush=True)
+            else:
+                print(f"[Tailscale] Funnel started in background on port {port}", flush=True)
         except (subprocess.CalledProcessError, FileNotFoundError) as e:
-            print(f"[Tailscale] Warning: Failed to start funnel: {e}")
+            err_detail = ""
+            if isinstance(e, subprocess.CalledProcessError):
+                err_detail = "\n".join(part.strip() for part in (e.stdout, e.stderr) if part and part.strip())
+            print(f"[Tailscale] Warning: Failed to start funnel: {err_detail or e}", flush=True)
+            if err_detail:
+                funnel_output = err_detail
 
     my_pid = os.getpid()
     write_pid_record(
@@ -59,6 +87,8 @@ def _run_server_foreground(host: str, port: int, is_detached_child: bool = False
         detached=is_detached_child,
         funnel_enabled=funnel_enabled,
         log_file=SERVER_LOG_PATH if is_detached_child else None,
+        public_url=public_url,
+        funnel_output=funnel_output,
     )
 
     cleaned_up = False
@@ -108,10 +138,15 @@ def _print_status() -> int:
     st = get_server_status()
     if st["running"]:
         mode = "detached" if st.get("detached") else "foreground"
+        public_line = ""
+        if st.get("public_url"):
+            public_line = f"\n  Public URL: {st['public_url']}"
+        elif st.get("funnel_enabled"):
+            public_line = "\n  Public URL: (Tailscale Funnel enabled — run `tailscale funnel status`)"
         print(
             f"AODLF Server: RUNNING ({mode})\n"
             f"  PID:        {st['pid']}\n"
-            f"  URL:        {st['url']}\n"
+            f"  URL:        {st['url']}{public_line}\n"
             f"  Started At: {st.get('started_at') or 'unknown'}\n"
             f"  Log File:   {st.get('log_file') or 'stdout'}"
         )

@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -55,6 +56,55 @@ def _read_pid_record() -> Optional[Dict[str, Any]]:
         return None
 
 
+def extract_funnel_url(text: str) -> Optional[str]:
+    """Extracts the first public https:// Tailscale Funnel URL from CLI output."""
+    if not text:
+        return None
+    matches = re.findall(r"https://[^\s\"'<>]+", text)
+    for url in matches:
+        cleaned = url.rstrip(".,;:)/")
+        if ".ts.net" in cleaned.lower():
+            return cleaned
+    return matches[0].rstrip(".,;:)/") if matches else None
+
+
+def query_tailscale_funnel_status() -> Tuple[Optional[str], str]:
+    """Queries `tailscale funnel status` (and falls back to DNSName) for the public HTTPS address."""
+    combined_out = ""
+    try:
+        res = subprocess.run(
+            ["tailscale", "funnel", "status"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        combined_out = "\n".join(part.strip() for part in (res.stdout, res.stderr) if part and part.strip())
+        url = extract_funnel_url(combined_out)
+        if url:
+            return url, combined_out
+    except Exception:
+        pass
+
+    try:
+        res_json = subprocess.run(
+            ["tailscale", "status", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if res_json.returncode == 0 and res_json.stdout.strip():
+            payload = json.loads(res_json.stdout)
+            dns_name = ((payload.get("Self") or {}).get("DNSName") or "").strip().rstrip(".")
+            if dns_name:
+                return f"https://{dns_name}", combined_out
+    except Exception:
+        pass
+
+    return None, combined_out
+
+
 def write_pid_record(
     pid: int,
     host: str,
@@ -62,6 +112,8 @@ def write_pid_record(
     detached: bool,
     funnel_enabled: bool,
     log_file: Optional[Path] = None,
+    public_url: Optional[str] = None,
+    funnel_output: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Persists PID and create_time metadata to data/server.pid.json."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -80,6 +132,8 @@ def write_pid_record(
         "started_at": datetime.now(timezone.utc).isoformat(),
         "detached": bool(detached),
         "funnel_enabled": bool(funnel_enabled),
+        "public_url": public_url,
+        "funnel_output": funnel_output,
         "log_file": str(log_file) if log_file else None,
     }
     SERVER_PID_PATH.write_text(json.dumps(record, indent=2), encoding="utf-8")
@@ -167,6 +221,8 @@ def get_server_status() -> Dict[str, Any]:
             "started_at": record.get("started_at"),
             "detached": bool(record.get("detached", False)),
             "funnel_enabled": bool(record.get("funnel_enabled", False)),
+            "public_url": record.get("public_url"),
+            "funnel_output": record.get("funnel_output"),
             "log_file": record.get("log_file"),
             "orphans": [p.pid for p in orphans],
         }
@@ -182,6 +238,8 @@ def get_server_status() -> Dict[str, Any]:
             "started_at": None,
             "detached": True,
             "funnel_enabled": os.getenv("AODLF_FUNNEL_ENABLED", "false").lower() == "true",
+            "public_url": None,
+            "funnel_output": None,
             "log_file": str(SERVER_LOG_PATH) if SERVER_LOG_PATH.exists() else None,
             "orphans": [p.pid for p in orphans],
         }
@@ -195,6 +253,8 @@ def get_server_status() -> Dict[str, Any]:
         "started_at": None,
         "detached": False,
         "funnel_enabled": False,
+        "public_url": None,
+        "funnel_output": None,
         "log_file": str(SERVER_LOG_PATH) if SERVER_LOG_PATH.exists() else None,
         "orphans": [],
     }
@@ -306,10 +366,10 @@ def start_detached_server(
         time.sleep(0.25)
 
     final_status = get_server_status()
+    funnel_on = os.getenv("AODLF_FUNNEL_ENABLED", "false").lower() == "true"
     if not final_status["running"]:
         # Child may still be binding if health check timed out; verify directly
         if proc.poll() is None:
-            funnel_on = os.getenv("AODLF_FUNNEL_ENABLED", "false").lower() == "true"
             final_status = write_pid_record(
                 pid=proc.pid,
                 host=bind_host,
@@ -323,10 +383,54 @@ def start_detached_server(
             tail = _tail_lines(SERVER_LOG_PATH, lines=15)
             return False, f"Detached server failed to start.\n{tail}".strip(), None
 
+    public_url = final_status.get("public_url")
+    funnel_output = (final_status.get("funnel_output") or "").strip()
+    if funnel_on or final_status.get("funnel_enabled"):
+        if not public_url and not funnel_output:
+            # Give the child's `tailscale funnel -bg` call a moment to finish writing PID metadata
+            wait_until = time.monotonic() + 3.0
+            while time.monotonic() < wait_until:
+                refreshed = get_server_status()
+                if refreshed.get("public_url") or refreshed.get("funnel_output"):
+                    final_status = refreshed
+                    public_url = refreshed.get("public_url")
+                    funnel_output = (refreshed.get("funnel_output") or "").strip()
+                    break
+                time.sleep(0.25)
+        if not public_url:
+            queried_url, queried_out = query_tailscale_funnel_status()
+            if queried_url:
+                public_url = queried_url
+            if queried_out and not funnel_output:
+                funnel_output = queried_out
+            if public_url or funnel_output:
+                final_status = write_pid_record(
+                    pid=final_status.get("pid") or proc.pid,
+                    host=bind_host,
+                    port=bind_port,
+                    detached=True,
+                    funnel_enabled=True,
+                    log_file=SERVER_LOG_PATH,
+                    public_url=public_url,
+                    funnel_output=funnel_output or None,
+                )
+                final_status["running"] = True
+
     note = "ready" if healthy else "starting (health probe timed out, process is alive)"
+    msg_lines = [
+        f"AODLF server started in background ({note}) — PID {proc.pid}, URL: http://{_probe_host(bind_host)}:{bind_port}, Log: {SERVER_LOG_PATH}"
+    ]
+    if funnel_on or final_status.get("funnel_enabled"):
+        if public_url:
+            msg_lines.append(f"Public Funnel URL: {public_url}")
+        if funnel_output:
+            msg_lines.append(f"[Tailscale Funnel]\n{funnel_output}")
+        elif not public_url:
+            msg_lines.append("[Tailscale Funnel] Enabled, but public address could not be determined yet. Run `tailscale funnel status` to verify.")
+
     return (
         True,
-        f"AODLF server started in background ({note}) — PID {proc.pid}, URL: http://{_probe_host(bind_host)}:{bind_port}, Log: {SERVER_LOG_PATH}",
+        "\n".join(msg_lines),
         final_status,
     )
 

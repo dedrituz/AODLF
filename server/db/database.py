@@ -1,5 +1,5 @@
 """
-Persistent SQLite database for AODLF Server (v0.4.2).
+Persistent SQLite database for AODLF Server (v0.4.3).
 Stores organization settings, users (levels 0-3), invites, UI workspaces,
 persistent chats/messages, notifications, and append-only audit logs.
 """
@@ -24,7 +24,9 @@ from server.config.settings import (
     DEFAULT_MONITORING_NOTICE,
     DEFAULT_ROLE_LABELS,
     INVITE_EXPIRE_DAYS,
+    MATERIALS_DIR,
     REPO_RAG_DIR,
+    SUBMISSIONS_DIR,
     UPLOADS_DIR,
 )
 
@@ -55,12 +57,16 @@ class Database:
         uploads_dir: Optional[Path] = None,
         repo_rag_dir: Optional[Path] = None,
         classroom_rag_dir: Optional[Path] = None,
+        materials_dir: Optional[Path] = None,
+        submissions_dir: Optional[Path] = None,
     ):
         self.db_path = Path(db_path) if db_path is not None else APP_DB_PATH
         self.chat_rag_dir = Path(chat_rag_dir) if chat_rag_dir is not None else CHAT_RAG_DIR
         self.uploads_dir = Path(uploads_dir) if uploads_dir is not None else UPLOADS_DIR
         self.repo_rag_dir = Path(repo_rag_dir) if repo_rag_dir is not None else REPO_RAG_DIR
         self.classroom_rag_dir = Path(classroom_rag_dir) if classroom_rag_dir is not None else CLASSROOM_RAG_DIR
+        self.materials_dir = Path(materials_dir) if materials_dir is not None else MATERIALS_DIR
+        self.submissions_dir = Path(submissions_dir) if submissions_dir is not None else SUBMISSIONS_DIR
         self._lock = threading.RLock()
         self._conn: Optional[sqlite3.Connection] = None
         self.init_db()
@@ -93,6 +99,8 @@ class Database:
         self.repo_rag_dir.mkdir(parents=True, exist_ok=True)
         self.classroom_rag_dir.mkdir(parents=True, exist_ok=True)
         self.uploads_dir.mkdir(parents=True, exist_ok=True)
+        self.materials_dir.mkdir(parents=True, exist_ok=True)
+        self.submissions_dir.mkdir(parents=True, exist_ok=True)
         BACKUPS_DIR.mkdir(parents=True, exist_ok=True)
 
         with self._lock:
@@ -123,6 +131,7 @@ class Database:
                     data_purged INTEGER NOT NULL DEFAULT 0,
                     token_version INTEGER NOT NULL DEFAULT 1,
                     auth_provider TEXT NOT NULL DEFAULT 'local',
+                    monitoring_notice_seen INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -165,6 +174,7 @@ class Database:
                     member_role TEXT NOT NULL DEFAULT 'member' CHECK (member_role IN ('owner', 'moderator', 'member')),
                     workspace_id TEXT REFERENCES workspaces(id) ON DELETE SET NULL,
                     joined_at TEXT NOT NULL,
+                    last_seen_at TEXT,
                     PRIMARY KEY (classroom_id, user_id)
                 );
 
@@ -300,6 +310,81 @@ class Database:
                     PRIMARY KEY (server_id, tool_name)
                 );
 
+                CREATE TABLE IF NOT EXISTS course_materials (
+                    id TEXT PRIMARY KEY,
+                    classroom_id TEXT NOT NULL REFERENCES classrooms(id) ON DELETE CASCADE,
+                    creator_id TEXT NOT NULL REFERENCES users(id),
+                    title TEXT NOT NULL,
+                    material_type TEXT NOT NULL CHECK (material_type IN ('assignment', 'quiz', 'flashcards', 'revision_notes')),
+                    source_origin TEXT NOT NULL DEFAULT 'generated' CHECK (source_origin IN ('generated', 'uploaded')),
+                    visibility TEXT NOT NULL DEFAULT 'hidden' CHECK (visibility IN ('visible', 'hidden')),
+                    stored_path TEXT,
+                    original_filename TEXT,
+                    content_type TEXT,
+                    content_json TEXT,
+                    max_marks REAL,
+                    results_released INTEGER NOT NULL DEFAULT 0,
+                    provider_id TEXT,
+                    model_id TEXT,
+                    prompt_instructions TEXT,
+                    source_files_json TEXT NOT NULL DEFAULT '[]',
+                    rag_indexed INTEGER NOT NULL DEFAULT 0,
+                    rag_doc_id TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS material_generation_logs (
+                    id TEXT PRIMARY KEY,
+                    material_id TEXT REFERENCES course_materials(id) ON DELETE SET NULL,
+                    classroom_id TEXT NOT NULL REFERENCES classrooms(id) ON DELETE CASCADE,
+                    user_id TEXT NOT NULL REFERENCES users(id),
+                    material_type TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    provider_id TEXT,
+                    model_id TEXT,
+                    prompt_instructions TEXT,
+                    source_files_json TEXT NOT NULL DEFAULT '[]',
+                    status TEXT NOT NULL DEFAULT 'completed',
+                    error_message TEXT,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS assignment_submissions (
+                    id TEXT PRIMARY KEY,
+                    material_id TEXT NOT NULL REFERENCES course_materials(id) ON DELETE CASCADE,
+                    classroom_id TEXT NOT NULL REFERENCES classrooms(id) ON DELETE CASCADE,
+                    student_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    original_filename TEXT NOT NULL,
+                    stored_path TEXT NOT NULL,
+                    content_type TEXT,
+                    size_bytes INTEGER NOT NULL,
+                    score REAL,
+                    max_marks_override REAL,
+                    feedback TEXT NOT NULL DEFAULT '',
+                    graded_by TEXT REFERENCES users(id),
+                    graded_at TEXT,
+                    submitted_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(material_id, student_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS quiz_attempts (
+                    id TEXT PRIMARY KEY,
+                    material_id TEXT NOT NULL REFERENCES course_materials(id) ON DELETE CASCADE,
+                    classroom_id TEXT NOT NULL REFERENCES classrooms(id) ON DELETE CASCADE,
+                    student_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    answers_json TEXT NOT NULL DEFAULT '{}',
+                    auto_score REAL NOT NULL DEFAULT 0,
+                    override_score REAL,
+                    max_score REAL NOT NULL DEFAULT 0,
+                    question_overrides_json TEXT NOT NULL DEFAULT '{}',
+                    graded_by TEXT REFERENCES users(id),
+                    submitted_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(material_id, student_id)
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
                 CREATE INDEX IF NOT EXISTS idx_invites_token ON invites(token);
                 CREATE INDEX IF NOT EXISTS idx_workspaces_owner ON workspaces(owner_id);
@@ -312,9 +397,19 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_attachments_scope ON attachments(scope_type, scope_id);
                 CREATE INDEX IF NOT EXISTS idx_attachments_owner ON attachments(owner_id);
                 CREATE INDEX IF NOT EXISTS idx_repo_perms_user ON repository_permissions(user_id);
+                CREATE INDEX IF NOT EXISTS idx_course_materials_classroom ON course_materials(classroom_id);
+                CREATE INDEX IF NOT EXISTS idx_mat_gen_logs_user ON material_generation_logs(user_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_assign_subs_mat ON assignment_submissions(material_id);
+                CREATE INDEX IF NOT EXISTS idx_quiz_attempts_mat ON quiz_attempts(material_id);
                 """
             )
             # Safe column migration fallback if opening an older DB
+            cm_cols = {r[1] for r in conn.execute("PRAGMA table_info(classroom_members)").fetchall()}
+            if "last_seen_at" not in cm_cols:
+                conn.execute("ALTER TABLE classroom_members ADD COLUMN last_seen_at TEXT")
+            user_cols = {r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+            if "monitoring_notice_seen" not in user_cols:
+                conn.execute("ALTER TABLE users ADD COLUMN monitoring_notice_seen INTEGER NOT NULL DEFAULT 0")
             chat_cols = {r[1] for r in conn.execute("PRAGMA table_info(chats)").fetchall()}
             if "classroom_id" not in chat_cols:
                 conn.execute("ALTER TABLE chats ADD COLUMN classroom_id TEXT")
@@ -669,6 +764,16 @@ class Database:
             )
             conn.commit()
 
+    def dismiss_monitoring_notice(self, user_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            conn.execute(
+                "UPDATE users SET monitoring_notice_seen = 1, updated_at = ? WHERE id = ?",
+                (utc_now_iso(), user_id),
+            )
+            conn.commit()
+            return self.get_user_by_id(user_id)
+
     def suspend_user(self, user_id: str, reason: str, actor_id: str) -> Optional[Dict[str, Any]]:
         now = utc_now_iso()
         clean_reason = (reason or "").strip() or "Suspended by an administrator."
@@ -702,7 +807,7 @@ class Database:
                     suspended_at = NULL,
                     suspended_by = NULL,
                     updated_at = ?
-                WHERE id = ? AND status = 'suspended'
+                WHERE id = ? AND status IN ('suspended', 'pending')
                 """,
                 (now, user_id),
             )
@@ -1055,6 +1160,7 @@ class Database:
                     cm.member_role,
                     cm.workspace_id,
                     cm.joined_at,
+                    cm.last_seen_at,
                     (SELECT COUNT(*) FROM classroom_members m2 WHERE m2.classroom_id = cr.id) AS member_count,
                     (SELECT COUNT(*) FROM chats ch WHERE ch.classroom_id = cr.id AND ch.owner_id = ?) AS chat_count,
                     (SELECT COUNT(*) FROM classroom_posts cp WHERE cp.classroom_id = cr.id) AS post_count,
@@ -1063,15 +1169,77 @@ class Database:
                             (SELECT COUNT(*) FROM attachments a WHERE a.scope_type = 'classroom' AND a.scope_id = cr.id)
                         ELSE
                             (SELECT COUNT(*) FROM attachments a WHERE a.scope_type = 'classroom' AND a.scope_id = cr.id AND a.visibility = 'visible')
-                    END AS resource_count
+                    END AS resource_count,
+                    (
+                        (SELECT COUNT(*) FROM classroom_posts cp
+                         WHERE cp.classroom_id = cr.id AND cp.author_id != ?
+                           AND cp.created_at > COALESCE(cm.last_seen_at, cm.joined_at))
+                        +
+                        (SELECT COUNT(*) FROM attachments a
+                         WHERE a.scope_type = 'classroom' AND a.scope_id = cr.id AND a.owner_id != ?
+                           AND a.created_at > COALESCE(cm.last_seen_at, cm.joined_at)
+                           AND (cm.member_role IN ('owner', 'moderator') OR a.visibility = 'visible'))
+                        +
+                        (SELECT COUNT(*) FROM course_materials m
+                         WHERE m.classroom_id = cr.id AND m.creator_id != ?
+                           AND m.created_at > COALESCE(cm.last_seen_at, cm.joined_at)
+                           AND (cm.member_role IN ('owner', 'moderator') OR m.visibility = 'visible'))
+                        +
+                        (SELECT COUNT(*) FROM messages msg
+                         JOIN chats ch2 ON msg.chat_id = ch2.id
+                         WHERE ch2.classroom_id = cr.id AND ch2.owner_id = ?
+                           AND msg.role = 'assistant'
+                           AND msg.created_at > COALESCE(cm.last_seen_at, cm.joined_at))
+                    ) AS unread_count
                 FROM classrooms cr
                 JOIN classroom_members cm ON cr.id = cm.classroom_id
                 WHERE cm.user_id = ?
-                ORDER BY cr.updated_at DESC
+                ORDER BY cr.name COLLATE NOCASE ASC
                 """,
-                (user_id, user_id),
+                (user_id, user_id, user_id, user_id, user_id, user_id),
             ).fetchall()
             return [_row_to_dict(r) for r in rows if r is not None]  # type: ignore[misc]
+
+    def mark_classroom_seen(self, classroom_id: str, user_id: str) -> None:
+        now = utc_now_iso()
+        with self._lock:
+            conn = self._connect()
+            conn.execute(
+                "UPDATE classroom_members SET last_seen_at = ? WHERE classroom_id = ? AND user_id = ?",
+                (now, classroom_id, user_id),
+            )
+            conn.commit()
+
+    def list_eligible_material_classrooms(self, user_id: str) -> List[Dict[str, Any]]:
+        """Classrooms owned/moderated by user that have >=1 independent file or >=1 linked repo with >=1 file."""
+        with self._lock:
+            conn = self._connect()
+            rows = conn.execute(
+                """
+                SELECT cr.*, cm.member_role
+                FROM classrooms cr
+                JOIN classroom_members cm ON cr.id = cm.classroom_id
+                WHERE cm.user_id = ?
+                  AND cm.member_role IN ('owner', 'moderator')
+                  AND (
+                      EXISTS (
+                          SELECT 1 FROM attachments a
+                          WHERE a.scope_type = 'classroom' AND a.scope_id = cr.id
+                      )
+                      OR EXISTS (
+                          SELECT 1 FROM classroom_repositories crep
+                          JOIN attachments a ON a.scope_type = 'repository' AND a.scope_id = crep.repository_id
+                          WHERE crep.classroom_id = cr.id
+                      )
+                  )
+                ORDER BY cr.name COLLATE NOCASE ASC
+                """,
+                (user_id,),
+            ).fetchall()
+            return [_row_to_dict(r) for r in rows if r is not None]  # type: ignore[misc]
+
+    def user_can_generate_material(self, user_id: str) -> bool:
+        return len(self.list_eligible_material_classrooms(user_id)) > 0
 
     def get_classroom_membership(self, classroom_id: str, user_id: str) -> Optional[Dict[str, Any]]:
         with self._lock:
@@ -1105,10 +1273,10 @@ class Database:
                 return existing
             conn.execute(
                 """
-                INSERT INTO classroom_members (classroom_id, user_id, member_role, workspace_id, joined_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO classroom_members (classroom_id, user_id, member_role, workspace_id, joined_at, last_seen_at)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (classroom_id, user_id, role, workspace_id, now),
+                (classroom_id, user_id, role, workspace_id, now, now),
             )
             conn.commit()
             return self.get_classroom_membership(classroom_id, user_id)  # type: ignore[return-value]
@@ -1217,6 +1385,8 @@ class Database:
                 "DELETE FROM attachments WHERE scope_type = 'classroom' AND scope_id = ?",
                 (classroom_id,),
             )
+            mat_rows = conn.execute("SELECT stored_path FROM course_materials WHERE classroom_id = ?", (classroom_id,)).fetchall()
+            sub_rows = conn.execute("SELECT stored_path FROM assignment_submissions WHERE classroom_id = ?", (classroom_id,)).fetchall()
             conn.execute("DELETE FROM classrooms WHERE id = ?", (classroom_id,))
             conn.commit()
 
@@ -1225,6 +1395,15 @@ class Database:
                 self._remove_scope_upload_dir("chat", cid)
             self._remove_rag_db_files(self.classroom_rag_dir, classroom_id)
             self._remove_scope_upload_dir("classroom", classroom_id)
+            for mr in mat_rows:
+                if mr["stored_path"]:
+                    Path(mr["stored_path"]).unlink(missing_ok=True)
+            for sr in sub_rows:
+                if sr["stored_path"]:
+                    Path(sr["stored_path"]).unlink(missing_ok=True)
+            mat_dir = self.materials_dir / classroom_id
+            if mat_dir.exists():
+                shutil.rmtree(mat_dir, ignore_errors=True)
             return chat_ids
 
     def list_classroom_chats(self, classroom_id: str, owner_id: str) -> List[Dict[str, Any]]:
@@ -1600,6 +1779,8 @@ class Database:
                     now,
                 ),
             )
+            if scope_type == "classroom":
+                conn.execute("UPDATE classrooms SET updated_at = ? WHERE id = ?", (now, scope_id))
             conn.commit()
             return self.get_attachment(aid)  # type: ignore[return-value]
 
@@ -1740,7 +1921,7 @@ class Database:
                 JOIN repository_permissions rp ON r.id = rp.repository_id
                 JOIN users u ON r.owner_id = u.id
                 WHERE rp.user_id = ?
-                ORDER BY r.updated_at DESC
+                ORDER BY r.name COLLATE NOCASE ASC
                 """,
                 (user_id,),
             ).fetchall()
@@ -2500,3 +2681,517 @@ class Database:
             )
             conn.commit()
             return self.get_mcp_tool_setting(server_id, tool_name)  # type: ignore[return-value]
+
+    # ------------------------------------------------------------------
+    # Course Materials, Generation Logs, Submissions & Quiz Attempts
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _decode_material_row(row: Optional[sqlite3.Row]) -> Optional[Dict[str, Any]]:
+        if row is None:
+            return None
+        d = _row_to_dict(row) or {}
+        try:
+            d["content"] = json.loads(d.get("content_json") or "null")
+        except Exception:
+            d["content"] = None
+        try:
+            d["source_files"] = json.loads(d.get("source_files_json") or "[]")
+        except Exception:
+            d["source_files"] = []
+        d["results_released"] = bool(d.get("results_released"))
+        d["rag_indexed"] = bool(d.get("rag_indexed"))
+        return d
+
+    def create_course_material(
+        self,
+        classroom_id: str,
+        creator_id: str,
+        title: str,
+        material_type: str,
+        source_origin: str = "generated",
+        visibility: str = "hidden",
+        stored_path: Optional[str] = None,
+        original_filename: Optional[str] = None,
+        content_type: Optional[str] = None,
+        content_json: Optional[Dict[str, Any]] = None,
+        max_marks: Optional[float] = None,
+        provider_id: Optional[str] = None,
+        model_id: Optional[str] = None,
+        prompt_instructions: Optional[str] = None,
+        source_files: Optional[List[Dict[str, Any]]] = None,
+        material_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if material_type not in ("assignment", "quiz", "flashcards", "revision_notes"):
+            raise ValueError("Invalid material_type.")
+        if source_origin not in ("generated", "uploaded"):
+            raise ValueError("Invalid source_origin.")
+        vis = visibility if visibility in ("visible", "hidden") else "hidden"
+        mid = material_id or str(uuid.uuid4())
+        now = utc_now_iso()
+        c_json = json.dumps(content_json, ensure_ascii=False) if content_json is not None else None
+        sf_json = json.dumps(source_files or [], ensure_ascii=False)
+        with self._lock:
+            conn = self._connect()
+            conn.execute(
+                """
+                INSERT INTO course_materials (
+                    id, classroom_id, creator_id, title, material_type, source_origin,
+                    visibility, stored_path, original_filename, content_type, content_json,
+                    max_marks, results_released, provider_id, model_id, prompt_instructions,
+                    source_files_json, rag_indexed, rag_doc_id, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 0, NULL, ?, ?)
+                """,
+                (
+                    mid,
+                    classroom_id,
+                    creator_id,
+                    (title or "").strip() or "Untitled Material",
+                    material_type,
+                    source_origin,
+                    vis,
+                    stored_path,
+                    original_filename,
+                    content_type,
+                    c_json,
+                    max_marks,
+                    provider_id,
+                    model_id,
+                    prompt_instructions,
+                    sf_json,
+                    now,
+                    now,
+                ),
+            )
+            conn.execute("UPDATE classrooms SET updated_at = ? WHERE id = ?", (now, classroom_id))
+            conn.commit()
+            return self.get_course_material(mid)  # type: ignore[return-value]
+
+    def get_course_material(self, material_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._connect().execute(
+                """
+                SELECT m.*, u.display_name AS creator_name, u.email AS creator_email
+                FROM course_materials m
+                JOIN users u ON m.creator_id = u.id
+                WHERE m.id = ?
+                """,
+                (material_id,),
+            ).fetchone()
+            return self._decode_material_row(row)
+
+    def list_classroom_materials(self, classroom_id: str, include_hidden: bool = True) -> List[Dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            if include_hidden:
+                rows = conn.execute(
+                    """
+                    SELECT m.*, u.display_name AS creator_name, u.email AS creator_email,
+                           (SELECT COUNT(*) FROM assignment_submissions s WHERE s.material_id = m.id) AS submission_count,
+                           (SELECT COUNT(*) FROM quiz_attempts qa WHERE qa.material_id = m.id) AS response_count
+                    FROM course_materials m
+                    JOIN users u ON m.creator_id = u.id
+                    WHERE m.classroom_id = ?
+                    ORDER BY m.created_at DESC
+                    """,
+                    (classroom_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT m.*, u.display_name AS creator_name, u.email AS creator_email,
+                           0 AS submission_count,
+                           0 AS response_count
+                    FROM course_materials m
+                    JOIN users u ON m.creator_id = u.id
+                    WHERE m.classroom_id = ? AND m.visibility = 'visible'
+                    ORDER BY m.created_at DESC
+                    """,
+                    (classroom_id,),
+                ).fetchall()
+            return [d for d in (self._decode_material_row(r) for r in rows) if d is not None]
+
+    def update_course_material(
+        self,
+        material_id: str,
+        title: Optional[str] = None,
+        visibility: Optional[str] = None,
+        max_marks: Any = _UNSET,
+        results_released: Optional[bool] = None,
+        content_json: Any = _UNSET,
+    ) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            cur = self.get_course_material(material_id)
+            if not cur:
+                return None
+            new_title = title.strip() if title is not None and title.strip() else cur["title"]
+            if visibility is not None:
+                if visibility not in ("visible", "hidden"):
+                    raise ValueError("Visibility must be 'visible' or 'hidden'.")
+                new_vis = visibility
+            else:
+                new_vis = cur["visibility"]
+            new_max_marks = cur["max_marks"] if max_marks is _UNSET else max_marks
+            new_released = int(bool(results_released)) if results_released is not None else int(bool(cur["results_released"]))
+            new_c_json = cur.get("content_json") if content_json is _UNSET else (
+                json.dumps(content_json, ensure_ascii=False) if content_json is not None else None
+            )
+            now = utc_now_iso()
+            conn = self._connect()
+            conn.execute(
+                """
+                UPDATE course_materials
+                SET title = ?, visibility = ?, max_marks = ?, results_released = ?,
+                    content_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (new_title, new_vis, new_max_marks, new_released, new_c_json, now, material_id),
+            )
+            conn.execute("UPDATE classrooms SET updated_at = ? WHERE id = ?", (now, cur["classroom_id"]))
+            conn.commit()
+            return self.get_course_material(material_id)
+
+    def set_course_material_rag_doc_id(self, material_id: str, doc_id: Optional[str]) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            conn.execute(
+                "UPDATE course_materials SET rag_indexed = ?, rag_doc_id = ? WHERE id = ?",
+                (1 if doc_id else 0, doc_id, material_id),
+            )
+            conn.commit()
+            return self.get_course_material(material_id)
+
+    def delete_course_material(self, material_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            mat = self.get_course_material(material_id)
+            if not mat:
+                return None
+            conn = self._connect()
+            sub_rows = conn.execute(
+                "SELECT stored_path FROM assignment_submissions WHERE material_id = ?",
+                (material_id,),
+            ).fetchall()
+            conn.execute("DELETE FROM course_materials WHERE id = ?", (material_id,))
+            conn.commit()
+            if mat.get("stored_path"):
+                Path(mat["stored_path"]).unlink(missing_ok=True)
+            for sr in sub_rows:
+                if sr["stored_path"]:
+                    Path(sr["stored_path"]).unlink(missing_ok=True)
+            sub_dir = self.submissions_dir / material_id
+            if sub_dir.exists():
+                shutil.rmtree(sub_dir, ignore_errors=True)
+            return mat
+
+    def create_material_generation_log(
+        self,
+        classroom_id: str,
+        user_id: str,
+        material_type: str,
+        title: str,
+        material_id: Optional[str] = None,
+        provider_id: Optional[str] = None,
+        model_id: Optional[str] = None,
+        prompt_instructions: Optional[str] = None,
+        source_files: Optional[List[Dict[str, Any]]] = None,
+        status: str = "completed",
+        error_message: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        lid = str(uuid.uuid4())
+        now = utc_now_iso()
+        with self._lock:
+            conn = self._connect()
+            conn.execute(
+                """
+                INSERT INTO material_generation_logs (
+                    id, material_id, classroom_id, user_id, material_type, title,
+                    provider_id, model_id, prompt_instructions, source_files_json,
+                    status, error_message, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    lid,
+                    material_id,
+                    classroom_id,
+                    user_id,
+                    material_type,
+                    title,
+                    provider_id,
+                    model_id,
+                    prompt_instructions,
+                    json.dumps(source_files or [], ensure_ascii=False),
+                    status,
+                    error_message,
+                    now,
+                ),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM material_generation_logs WHERE id = ?", (lid,)).fetchone()
+            d = _row_to_dict(row) or {}
+            try:
+                d["source_files"] = json.loads(d.get("source_files_json") or "[]")
+            except Exception:
+                d["source_files"] = []
+            return d
+
+    def list_material_generation_logs(
+        self,
+        user_id: str,
+        classroom_id: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            if classroom_id:
+                rows = conn.execute(
+                    """
+                    SELECT l.*, cr.name AS classroom_name,
+                           m.visibility AS material_visibility,
+                           m.source_origin AS material_source_origin
+                    FROM material_generation_logs l
+                    JOIN classrooms cr ON l.classroom_id = cr.id
+                    JOIN classroom_members cm ON cr.id = cm.classroom_id AND cm.user_id = ?
+                    LEFT JOIN course_materials m ON l.material_id = m.id
+                    WHERE l.classroom_id = ? AND cm.member_role IN ('owner', 'moderator')
+                    ORDER BY l.created_at DESC
+                    LIMIT ?
+                    """,
+                    (user_id, classroom_id, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT l.*, cr.name AS classroom_name,
+                           m.visibility AS material_visibility,
+                           m.source_origin AS material_source_origin
+                    FROM material_generation_logs l
+                    JOIN classrooms cr ON l.classroom_id = cr.id
+                    JOIN classroom_members cm ON cr.id = cm.classroom_id AND cm.user_id = ?
+                    LEFT JOIN course_materials m ON l.material_id = m.id
+                    WHERE cm.member_role IN ('owner', 'moderator')
+                    ORDER BY l.created_at DESC
+                    LIMIT ?
+                    """,
+                    (user_id, limit),
+                ).fetchall()
+            out: List[Dict[str, Any]] = []
+            for r in rows:
+                d = _row_to_dict(r)
+                if not d:
+                    continue
+                try:
+                    d["source_files"] = json.loads(d.get("source_files_json") or "[]")
+                except Exception:
+                    d["source_files"] = []
+                out.append(d)
+            return out
+
+    def upsert_assignment_submission(
+        self,
+        material_id: str,
+        classroom_id: str,
+        student_id: str,
+        original_filename: str,
+        stored_path: str,
+        content_type: Optional[str],
+        size_bytes: int,
+    ) -> Dict[str, Any]:
+        sid = str(uuid.uuid4())
+        now = utc_now_iso()
+        with self._lock:
+            conn = self._connect()
+            existing = self.get_student_assignment_submission(material_id, student_id)
+            if existing and existing.get("stored_path") and existing["stored_path"] != stored_path:
+                Path(existing["stored_path"]).unlink(missing_ok=True)
+            conn.execute(
+                """
+                INSERT INTO assignment_submissions (
+                    id, material_id, classroom_id, student_id, original_filename,
+                    stored_path, content_type, size_bytes, submitted_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(material_id, student_id) DO UPDATE SET
+                    original_filename = excluded.original_filename,
+                    stored_path = excluded.stored_path,
+                    content_type = excluded.content_type,
+                    size_bytes = excluded.size_bytes,
+                    updated_at = excluded.updated_at
+                """,
+                (sid, material_id, classroom_id, student_id, original_filename, stored_path, content_type, int(size_bytes), now, now),
+            )
+            conn.commit()
+            return self.get_student_assignment_submission(material_id, student_id)  # type: ignore[return-value]
+
+    def get_assignment_submission(self, submission_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._connect().execute(
+                """
+                SELECT s.*, u.display_name AS student_name, u.email AS student_email
+                FROM assignment_submissions s
+                JOIN users u ON s.student_id = u.id
+                WHERE s.id = ?
+                """,
+                (submission_id,),
+            ).fetchone()
+            return _row_to_dict(row)
+
+    def get_student_assignment_submission(self, material_id: str, student_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._connect().execute(
+                """
+                SELECT s.*, u.display_name AS student_name, u.email AS student_email
+                FROM assignment_submissions s
+                JOIN users u ON s.student_id = u.id
+                WHERE s.material_id = ? AND s.student_id = ?
+                """,
+                (material_id, student_id),
+            ).fetchone()
+            return _row_to_dict(row)
+
+    def list_assignment_submissions(self, material_id: str) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._connect().execute(
+                """
+                SELECT s.*, u.display_name AS student_name, u.email AS student_email
+                FROM assignment_submissions s
+                JOIN users u ON s.student_id = u.id
+                WHERE s.material_id = ?
+                ORDER BY s.updated_at DESC
+                """,
+                (material_id,),
+            ).fetchall()
+            return [_row_to_dict(r) for r in rows if r is not None]  # type: ignore[misc]
+
+    def grade_assignment_submission(
+        self,
+        submission_id: str,
+        score: float,
+        graded_by: str,
+        max_marks_override: Any = _UNSET,
+        feedback: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        now = utc_now_iso()
+        with self._lock:
+            cur = self.get_assignment_submission(submission_id)
+            if not cur:
+                return None
+            new_max = cur["max_marks_override"] if max_marks_override is _UNSET else max_marks_override
+            new_fb = feedback if feedback is not None else cur.get("feedback", "")
+            conn = self._connect()
+            conn.execute(
+                """
+                UPDATE assignment_submissions
+                SET score = ?, max_marks_override = ?, feedback = ?, graded_by = ?, graded_at = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (float(score), new_max, new_fb, graded_by, now, now, submission_id),
+            )
+            conn.commit()
+            return self.get_assignment_submission(submission_id)
+
+    @staticmethod
+    def _decode_quiz_attempt(row: Optional[sqlite3.Row]) -> Optional[Dict[str, Any]]:
+        if row is None:
+            return None
+        d = _row_to_dict(row) or {}
+        try:
+            d["answers"] = json.loads(d.get("answers_json") or "{}")
+        except Exception:
+            d["answers"] = {}
+        try:
+            d["question_overrides"] = json.loads(d.get("question_overrides_json") or "{}")
+        except Exception:
+            d["question_overrides"] = {}
+        d["effective_score"] = d["override_score"] if d.get("override_score") is not None else d.get("auto_score", 0)
+        return d
+
+    def create_quiz_attempt(
+        self,
+        material_id: str,
+        classroom_id: str,
+        student_id: str,
+        answers: Dict[str, int],
+        auto_score: float,
+        max_score: float,
+    ) -> Dict[str, Any]:
+        qid = str(uuid.uuid4())
+        now = utc_now_iso()
+        with self._lock:
+            conn = self._connect()
+            conn.execute(
+                """
+                INSERT INTO quiz_attempts (
+                    id, material_id, classroom_id, student_id, answers_json,
+                    auto_score, override_score, max_score, question_overrides_json,
+                    submitted_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, '{}', ?, ?)
+                """,
+                (qid, material_id, classroom_id, student_id, json.dumps(answers), float(auto_score), float(max_score), now, now),
+            )
+            conn.commit()
+            return self.get_quiz_attempt(qid)  # type: ignore[return-value]
+
+    def get_quiz_attempt(self, attempt_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._connect().execute(
+                """
+                SELECT qa.*, u.display_name AS student_name, u.email AS student_email
+                FROM quiz_attempts qa
+                JOIN users u ON qa.student_id = u.id
+                WHERE qa.id = ?
+                """,
+                (attempt_id,),
+            ).fetchone()
+            return self._decode_quiz_attempt(row)
+
+    def get_student_quiz_attempt(self, material_id: str, student_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._connect().execute(
+                """
+                SELECT qa.*, u.display_name AS student_name, u.email AS student_email
+                FROM quiz_attempts qa
+                JOIN users u ON qa.student_id = u.id
+                WHERE qa.material_id = ? AND qa.student_id = ?
+                """,
+                (material_id, student_id),
+            ).fetchone()
+            return self._decode_quiz_attempt(row)
+
+    def list_quiz_attempts(self, material_id: str) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._connect().execute(
+                """
+                SELECT qa.*, u.display_name AS student_name, u.email AS student_email
+                FROM quiz_attempts qa
+                JOIN users u ON qa.student_id = u.id
+                WHERE qa.material_id = ?
+                ORDER BY qa.submitted_at DESC
+                """,
+                (material_id,),
+            ).fetchall()
+            return [d for d in (self._decode_quiz_attempt(r) for r in rows) if d is not None]
+
+    def grade_quiz_attempt(
+        self,
+        attempt_id: str,
+        graded_by: str,
+        override_score: Any = _UNSET,
+        question_overrides: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        now = utc_now_iso()
+        with self._lock:
+            cur = self.get_quiz_attempt(attempt_id)
+            if not cur:
+                return None
+            new_override = cur["override_score"] if override_score is _UNSET else override_score
+            new_q_ov = question_overrides if question_overrides is not None else cur.get("question_overrides", {})
+            conn = self._connect()
+            conn.execute(
+                """
+                UPDATE quiz_attempts
+                SET override_score = ?, question_overrides_json = ?, graded_by = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (new_override, json.dumps(new_q_ov), graded_by, now, attempt_id),
+            )
+            conn.commit()
+            return self.get_quiz_attempt(attempt_id)

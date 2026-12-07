@@ -1,5 +1,5 @@
-import { bootstrapAuthenticatedPage } from "./shell.js";
-import { initAdminModule } from "./admin.js";
+import { bootstrapAuthenticatedPage } from "./shell.js?v=0.4.3";
+import { initAdminModule } from "./admin.js?v=0.4.3";
 
 async function main() {
   const me = await bootstrapAuthenticatedPage("admin");

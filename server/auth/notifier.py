@@ -3,12 +3,57 @@ Notification service for suspensions, unsuspensions, invites, and account change
 Sends SMTP email when configured in .env and always records notifications in SQLite.
 """
 
+from datetime import datetime, timezone
 from email.message import EmailMessage
+import json
 import os
+from pathlib import Path
 import smtplib
-from typing import Any, Dict, Optional
+import threading
+from typing import Any, Dict, List, Optional
 
+from server.config.settings import INVITES_LOG_PATH
 from server.db.database import Database
+
+_INVITE_LOG_LOCK = threading.Lock()
+
+
+def record_invite_log(
+    invite: Dict[str, Any],
+    invite_url: str,
+    role_label: str,
+    org_name: str,
+    source: str = "web",
+    log_path: Optional[Path] = None,
+) -> Path:
+    """Appends generated invite details (URL and token separately) to a local JSON log."""
+    target_path = Path(log_path) if log_path is not None else INVITES_LOG_PATH
+    entry = {
+        "created_at": invite.get("created_at") or datetime.now(timezone.utc).isoformat(),
+        "invite_id": invite.get("id"),
+        "email": invite.get("email"),
+        "target_access_level": int(invite.get("target_access_level") or 3),
+        "role_label": role_label,
+        "org_name": org_name,
+        "invited_by": invite.get("invited_by") or source,
+        "source": source,
+        "invite_token": invite.get("token"),
+        "invite_url": invite_url,
+        "expires_at": invite.get("expires_at"),
+    }
+    with _INVITE_LOG_LOCK:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        entries: List[Dict[str, Any]] = []
+        if target_path.exists():
+            try:
+                loaded = json.loads(target_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, list):
+                    entries = loaded
+            except Exception:
+                entries = []
+        entries.append(entry)
+        target_path.write_text(json.dumps(entries, indent=2, ensure_ascii=False), encoding="utf-8")
+    return target_path
 
 
 class Notifier:

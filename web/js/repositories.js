@@ -1,10 +1,26 @@
-import { apiFetch } from "./api.js";
-import { esc, formatBytes, showConfirmModal, showFormModal } from "./shell.js";
+import { apiFetch } from "./api.js?v=0.4.3";
+import { esc, formatBytes, showConfirmModal, showContextMenu, showFormModal } from "./shell.js?v=0.4.3";
+
+const PLUS_SVG = `<svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M6 1.5v9M1.5 6h9" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>`;
 
 export function initRepositoriesModule({ onUrlChange } = {}) {
   const homeEl = document.getElementById("repos-home-view");
   const detailEl = document.getElementById("repo-detail-view");
   let activeSubtab = "resources"; // "resources" | "sharing"
+  let currentSort = "name_asc";
+
+  function sortReposList(repos) {
+    const arr = [...repos];
+    arr.sort((a, b) => {
+      if (currentSort === "name_asc") return (a.name || "").localeCompare(b.name || "", undefined, { sensitivity: "base" });
+      if (currentSort === "name_desc") return (b.name || "").localeCompare(a.name || "", undefined, { sensitivity: "base" });
+      if (currentSort === "newest") return (b.created_at || "").localeCompare(a.created_at || "");
+      if (currentSort === "oldest") return (a.created_at || "").localeCompare(b.created_at || "");
+      if (currentSort === "updated_desc") return (b.updated_at || "").localeCompare(a.updated_at || "");
+      return 0;
+    });
+    return arr;
+  }
 
   async function promptCreateRepository() {
     const res = await showFormModal({
@@ -34,7 +50,7 @@ export function initRepositoriesModule({ onUrlChange } = {}) {
         sensitivity: res.sensitivity,
       }),
     });
-    await openRepository(created.id);
+    await renderHome();
     return created;
   }
 
@@ -42,7 +58,8 @@ export function initRepositoriesModule({ onUrlChange } = {}) {
     if (onUrlChange) onUrlChange("/repositories");
     detailEl.classList.add("hidden");
     homeEl.classList.remove("hidden");
-    const repos = await apiFetch("/api/repositories");
+    const rawRepos = await apiFetch("/api/repositories");
+    const repos = sortReposList(rawRepos);
 
     let bodyHtml = "";
     if (repos.length === 0) {
@@ -51,8 +68,8 @@ export function initRepositoriesModule({ onUrlChange } = {}) {
           <h3>No Repositories Yet</h3>
           <p class="muted">Create a shared resource collection to index documents once and reuse them across Classrooms and Chats.</p>
           <div class="row-actions" style="justify-content:center;margin-top:16px;">
-            <button type="button" id="empty-create-repo-btn" class="btn btn-primary btn-create-plus">
-              <span class="plus-icon">+</span> Create Repository
+            <button type="button" id="empty-create-repo-btn" class="btn btn-primary btn-create-plus" title="Create a new shared repository">
+              <span class="plus-icon">${PLUS_SVG}</span> Create Repository
             </button>
           </div>
         </div>
@@ -62,7 +79,7 @@ export function initRepositoriesModule({ onUrlChange } = {}) {
         <div class="classrooms-grid">
           ${repos
             .map((r) => `
-              <div class="classroom-card" data-open-repo="${esc(r.id)}">
+              <div class="classroom-card" data-open-repo="${esc(r.id)}" title="${esc(`${r.name} (${r.permission}, ${r.sensitivity}) · ${r.item_count || 0} files (Right-click for quick actions)`)}">
                 <div class="classroom-card-header">
                   <h3 class="classroom-card-title">📦 ${esc(r.name)}</h3>
                   <span class="pill">${esc(r.permission)}</span>
@@ -89,19 +106,73 @@ export function initRepositoriesModule({ onUrlChange } = {}) {
           <h2>Repositories</h2>
           <div class="small muted">Shared resource collections indexed once and reusable across Classrooms and Chats</div>
         </div>
-        <button type="button" id="home-create-repo-btn" class="btn btn-primary btn-create-plus">
-          <span class="plus-icon">+</span> Create Repository
-        </button>
+        <div class="row-actions">
+          <div class="sort-filter-bar">
+            <label class="small muted">Sort:
+              <select id="repos-sort-select" class="compact-select">
+                <option value="name_asc" ${currentSort === "name_asc" ? "selected" : ""}>Name (A–Z)</option>
+                <option value="name_desc" ${currentSort === "name_desc" ? "selected" : ""}>Name (Z–A)</option>
+                <option value="newest" ${currentSort === "newest" ? "selected" : ""}>Newest</option>
+                <option value="oldest" ${currentSort === "oldest" ? "selected" : ""}>Oldest</option>
+                <option value="updated_desc" ${currentSort === "updated_desc" ? "selected" : ""}>Recently Updated</option>
+              </select>
+            </label>
+          </div>
+          <button type="button" id="home-create-repo-btn" class="btn btn-primary btn-create-plus" title="Create a new shared repository">
+            <span class="plus-icon">${PLUS_SVG}</span> Create Repository
+          </button>
+        </div>
       </div>
       ${bodyHtml}
     `;
+
+    const sortSel = document.getElementById("repos-sort-select");
+    if (sortSel) {
+      sortSel.addEventListener("change", () => {
+        currentSort = sortSel.value;
+        renderHome();
+      });
+    }
 
     document.getElementById("home-create-repo-btn").addEventListener("click", promptCreateRepository);
     const emptyBtn = document.getElementById("empty-create-repo-btn");
     if (emptyBtn) emptyBtn.addEventListener("click", promptCreateRepository);
 
+    const repoMap = new Map(repos.map((r) => [r.id, r]));
     homeEl.querySelectorAll("[data-open-repo]").forEach((card) => {
       card.addEventListener("click", () => openRepository(card.dataset.openRepo));
+      card.addEventListener("contextmenu", (e) => {
+        const rid = card.dataset.openRepo;
+        const r = repoMap.get(rid);
+        const items = [
+          { label: "Open Repository", icon: "📦", onClick: () => openRepository(rid) },
+          {
+            label: "Copy Repository Link",
+            icon: "🔗",
+            onClick: () => navigator.clipboard?.writeText(`${window.location.origin}/repositories/${encodeURIComponent(rid)}`).catch(() => {}),
+          },
+        ];
+        if (r && r.permission === "owner") {
+          items.push({ separator: true });
+          items.push({
+            label: "Delete Repository",
+            icon: "🗑",
+            danger: true,
+            onClick: async () => {
+              const ok = await showConfirmModal({
+                title: "Delete Repository",
+                message: `Permanently delete repository '${r.name}' and all its indexed files?`,
+                confirmLabel: "Delete Repository",
+                danger: true,
+              });
+              if (!ok) return;
+              await apiFetch(`/api/repositories/${encodeURIComponent(rid)}`, { method: "DELETE" });
+              await renderHome();
+            },
+          });
+        }
+        showContextMenu(e, items);
+      });
     });
   }
 
@@ -215,8 +286,9 @@ export function initRepositoriesModule({ onUrlChange } = {}) {
               </label>
               <button type="button" id="repo-upload-btn" class="btn btn-primary btn-sm">📎 Choose File &amp; Upload</button>
             </div>
+            <div id="repo-resource-status" class="alert alert-info hidden" style="margin-top:10px;"></div>
           </div>
-        ` : ""}
+        ` : `<div id="repo-resource-status" class="alert alert-info hidden" style="margin-bottom:10px;"></div>`}
         <div class="admin-section">
           <h3>Repository Files</h3>
           ${data.resources.length === 0 ? `<p class="muted">No files uploaded to this repository yet.</p>` : `
@@ -249,30 +321,64 @@ export function initRepositoriesModule({ onUrlChange } = {}) {
 
       if (canEdit) {
         const fInput = document.getElementById("repo-file-input");
-        document.getElementById("repo-upload-btn").addEventListener("click", () => {
+        const uploadBtn = document.getElementById("repo-upload-btn");
+        const statusEl = document.getElementById("repo-resource-status");
+        const setStatus = (msg, tone = "info") => {
+          if (!statusEl) return;
+          if (!msg) {
+            statusEl.classList.add("hidden");
+            statusEl.textContent = "";
+            return;
+          }
+          statusEl.className = `alert alert-${tone}`;
+          statusEl.textContent = msg;
+        };
+
+        uploadBtn.addEventListener("click", () => {
           fInput.value = "";
           fInput.click();
         });
         fInput.addEventListener("change", async () => {
           if (!fInput.files || !fInput.files.length) return;
-          const fd = new FormData();
-          fd.append("file", fInput.files[0]);
-          fd.append("visibility", document.getElementById("repo-upload-vis").value);
-          await apiFetch(`/api/repositories/${encodeURIComponent(repoId)}/attachments`, {
-            method: "POST",
-            body: fd,
-          });
-          await openRepository(repoId);
+          const file = fInput.files[0];
+          const origText = uploadBtn.textContent;
+          uploadBtn.disabled = true;
+          uploadBtn.textContent = "Uploading & Indexing...";
+          setStatus(`Uploading '${file.name}' and indexing into repository RAG...`, "info");
+          try {
+            const fd = new FormData();
+            fd.append("file", file);
+            fd.append("visibility", document.getElementById("repo-upload-vis").value);
+            await apiFetch(`/api/repositories/${encodeURIComponent(repoId)}/attachments`, {
+              method: "POST",
+              body: fd,
+            });
+            await openRepository(repoId);
+          } catch (err) {
+            setStatus(`Upload failed: ${err.message}`, "error");
+            uploadBtn.disabled = false;
+            uploadBtn.textContent = origText;
+          }
         });
 
         bodyEl.querySelectorAll("[data-repo-vis]").forEach((btn) => {
           btn.addEventListener("click", async () => {
             const nextVis = btn.dataset.cur === "visible" ? "hidden" : "visible";
-            await apiFetch(`/api/repositories/${encodeURIComponent(repoId)}/attachments/${encodeURIComponent(btn.dataset.repoVis)}`, {
-              method: "PATCH",
-              body: JSON.stringify({ visibility: nextVis }),
-            });
-            await openRepository(repoId);
+            const origText = btn.textContent;
+            btn.disabled = true;
+            btn.textContent = "Updating...";
+            setStatus(`Changing file visibility to ${nextVis}...`, "info");
+            try {
+              await apiFetch(`/api/repositories/${encodeURIComponent(repoId)}/attachments/${encodeURIComponent(btn.dataset.repoVis)}`, {
+                method: "PATCH",
+                body: JSON.stringify({ visibility: nextVis }),
+              });
+              await openRepository(repoId);
+            } catch (err) {
+              setStatus(`Visibility update failed: ${err.message}`, "error");
+              btn.disabled = false;
+              btn.textContent = origText;
+            }
           });
         });
 
@@ -285,10 +391,20 @@ export function initRepositoriesModule({ onUrlChange } = {}) {
               danger: true,
             });
             if (!ok) return;
-            await apiFetch(`/api/repositories/${encodeURIComponent(repoId)}/attachments/${encodeURIComponent(btn.dataset.repoDelFile)}`, {
-              method: "DELETE",
-            });
-            await openRepository(repoId);
+            const origText = btn.textContent;
+            btn.disabled = true;
+            btn.textContent = "Deleting...";
+            setStatus("Deleting file and updating RAG index...", "info");
+            try {
+              await apiFetch(`/api/repositories/${encodeURIComponent(repoId)}/attachments/${encodeURIComponent(btn.dataset.repoDelFile)}`, {
+                method: "DELETE",
+              });
+              await openRepository(repoId);
+            } catch (err) {
+              setStatus(`Delete failed: ${err.message}`, "error");
+              btn.disabled = false;
+              btn.textContent = origText;
+            }
           });
         });
       }

@@ -1,28 +1,43 @@
-import { bootstrapAuthenticatedPage } from "./shell.js";
-import { initRepositoriesModule } from "./repositories.js";
+import { bootstrapAuthenticatedPage } from "./shell.js?v=0.4.3";
+import { initRepositoriesModule } from "./repositories.js?v=0.4.3";
 
 async function main() {
   const me = await bootstrapAuthenticatedPage("repositories");
   if (!me) return;
 
+  let suppressUrlPush = false;
+
   const reposModule = initRepositoriesModule({
     onUrlChange: (url) => {
-      if (window.location.pathname !== url) {
+      if (!suppressUrlPush && window.location.pathname !== url) {
         window.history.pushState({}, "", url);
       }
     },
   });
 
-  const parts = window.location.pathname.split("/").filter(Boolean);
-  if (parts.length >= 2 && parts[0] === "repositories") {
+  async function syncFromLocation() {
+    suppressUrlPush = true;
     try {
-      await reposModule.openRepository(parts[1]);
-      return;
-    } catch {
-      // fallback to home
+      const parts = window.location.pathname.split("/").filter(Boolean);
+      if (parts.length >= 2 && parts[0] === "repositories") {
+        try {
+          await reposModule.openRepository(decodeURIComponent(parts[1]));
+          return;
+        } catch {
+          // fallback to home
+        }
+      }
+      await reposModule.renderHome();
+    } finally {
+      suppressUrlPush = false;
     }
   }
-  await reposModule.renderHome();
+
+  window.addEventListener("popstate", () => {
+    syncFromLocation();
+  });
+
+  await syncFromLocation();
 }
 
 main();

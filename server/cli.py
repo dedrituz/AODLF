@@ -68,10 +68,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         st = get_server_status()
         if st["running"]:
             mode = "detached" if st.get("detached") else "foreground"
+            public_line = ""
+            if st.get("public_url"):
+                public_line = f"\n  Public URL: {st['public_url']}"
+            elif st.get("funnel_enabled"):
+                public_line = "\n  Public URL: (Tailscale Funnel enabled — run `tailscale funnel status`)"
             print(
                 f"AODLF Server: RUNNING ({mode})\n"
                 f"  PID:        {st['pid']}\n"
-                f"  URL:        {st['url']}\n"
+                f"  URL:        {st['url']}{public_line}\n"
                 f"  Started At: {st.get('started_at') or 'unknown'}\n"
                 f"  Log File:   {st.get('log_file') or 'stdout'}"
             )

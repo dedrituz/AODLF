@@ -1,5 +1,5 @@
-import { apiFetch, getToken, setToken } from "./api.js";
-import { bindThemeToggles, createThemeToggleHtml, initTheme } from "./theme.js";
+import { apiFetch, getToken, setToken } from "./api.js?v=0.4.3";
+import { bindThemeToggles, createThemeToggleHtml, initTheme } from "./theme.js?v=0.4.3";
 
 initTheme();
 
@@ -22,6 +22,13 @@ export function esc(str) {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
+}
+
+export function renderThemeIcon(name, alt = "", cls = "ui-icon") {
+  const safeName = esc(name);
+  const safeAlt = esc(alt);
+  const safeCls = esc(cls);
+  return `<img src="/static/assets/icons/light-${safeName}.png" alt="${safeAlt}" class="${safeCls} theme-icon-light" /><img src="/static/assets/icons/dark-${safeName}.png" alt="${safeAlt}" class="${safeCls} theme-icon-dark" />`;
 }
 
 export function formatBytes(bytes) {
@@ -199,17 +206,18 @@ export function showFormModal({ title, fields = [], submitLabel = "Save" }) {
   });
 }
 
-export function showConfirmModal({ title, message, confirmLabel = "Confirm", danger = false }) {
+export function showConfirmModal({ title, message, htmlMessage = null, confirmLabel = "Confirm", danger = false }) {
   return new Promise((resolve) => {
     const backdrop = document.createElement("div");
     backdrop.className = "modal-backdrop";
+    const bodyHtml = htmlMessage ? `<div class="small" style="margin:0;">${htmlMessage}</div>` : `<p class="small" style="margin:0;">${esc(message)}</p>`;
     backdrop.innerHTML = `
       <div class="modal-dialog" role="dialog" aria-modal="true">
         <div class="modal-header">
           <h3>${esc(title)}</h3>
           <button type="button" class="icon-btn" data-modal-no>✕</button>
         </div>
-        <p class="small" style="margin:0;">${esc(message)}</p>
+        ${bodyHtml}
         <div class="modal-actions">
           <button type="button" class="btn btn-secondary btn-sm" data-modal-no>Cancel</button>
           <button type="button" class="btn ${danger ? "btn-danger" : "btn-primary"} btn-sm" data-modal-yes>${esc(confirmLabel)}</button>
@@ -306,35 +314,115 @@ export async function renameChatWithDuplicatePrompt(chatId, initialTitle) {
   }
 }
 
-export function renderTopbar(activeNav, user, org) {
+let _activeContextMenu = null;
+
+export function hideContextMenu() {
+  if (_activeContextMenu) {
+    _activeContextMenu.remove();
+    _activeContextMenu = null;
+  }
+}
+
+/**
+ * Displays a custom right-click context menu at the pointer coordinates.
+ * items: Array<{ label: string, icon?: string, danger?: boolean, disabled?: boolean, separator?: boolean, title?: string, onClick?: Function }>
+ */
+export function showContextMenu(event, items = []) {
+  const validItems = (items || []).filter(Boolean);
+  if (!validItems.length) return;
+  event.preventDefault();
+  event.stopPropagation();
+  hideContextMenu();
+
+  const menu = document.createElement("div");
+  menu.className = "context-menu";
+  menu.setAttribute("role", "menu");
+
+  validItems.forEach((item) => {
+    if (item.separator) {
+      const sep = document.createElement("div");
+      sep.className = "context-menu-sep";
+      menu.appendChild(sep);
+      return;
+    }
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `context-menu-item${item.danger ? " context-menu-danger" : ""}`;
+    btn.setAttribute("role", "menuitem");
+    if (item.disabled) btn.disabled = true;
+    if (item.title) btn.title = item.title;
+    btn.innerHTML = `${item.icon ? `<span class="ctx-icon">${esc(item.icon)}</span>` : ""}<span>${esc(item.label)}</span>`;
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      hideContextMenu();
+      if (!item.disabled && typeof item.onClick === "function") {
+        item.onClick();
+      }
+    });
+    menu.appendChild(btn);
+  });
+
+  document.body.appendChild(menu);
+  _activeContextMenu = menu;
+
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const rect = menu.getBoundingClientRect();
+  const left = Math.max(8, Math.min(event.clientX, vw - rect.width - 8));
+  const top = Math.max(8, Math.min(event.clientY, vh - rect.height - 8));
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("mousedown", (e) => {
+    if (_activeContextMenu && !_activeContextMenu.contains(e.target)) {
+      hideContextMenu();
+    }
+  });
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") hideContextMenu();
+  });
+  window.addEventListener("scroll", hideContextMenu, true);
+  window.addEventListener("resize", hideContextMenu);
+}
+
+export function renderTopbar(activeNav, user, org, opts = {}) {
   const headerEl = document.getElementById("app-topbar");
   const bannerEl = document.getElementById("monitoring-banner");
   const isAdmin = Number(user.access_level) === 1;
   const isPending = user.status === "pending";
+  const canGenerateMaterial = Boolean(opts.canGenerateMaterial);
 
   if (headerEl) {
-    const navHtml = isPending
-      ? `<a href="/me" class="nav-link ${activeNav === "me" ? "active" : ""}">Profile</a>`
-      : `
-          <a href="/classroom" class="nav-link ${activeNav === "classroom" ? "active" : ""}">Classroom</a>
-          <a href="/repositories" class="nav-link ${activeNav === "repositories" ? "active" : ""}">Repositories</a>
-          <a href="/research" class="nav-link ${activeNav === "research" ? "active" : ""}">Research</a>
-          ${isAdmin ? `<a href="/admin" class="nav-link ${activeNav === "admin" ? "active" : ""}">Admin Settings</a>` : ""}
-        `;
+    let navHtml = "";
+    if (!isPending && activeNav !== "me") {
+      navHtml = `
+        <a href="/classroom" class="nav-link ${activeNav === "classroom" ? "active" : ""}" title="Strict RAG-grounded classrooms, notices, and study chats">Classroom</a>
+        <a href="/repositories" class="nav-link ${activeNav === "repositories" ? "active" : ""}" title="Shared resource collections indexed once for classrooms and chats">Repositories</a>
+        <a href="/research" class="nav-link ${activeNav === "research" ? "active" : ""}" title="Open-domain research conversations with optional web search">Research</a>
+        ${canGenerateMaterial ? `<a href="/generate-material" class="nav-link ${activeNav === "generate-material" ? "active" : ""}" title="Generate assignments, quizzes, flash cards, and revision notes from classroom materials">Generate Material</a>` : ""}
+        ${isAdmin ? `<a href="/admin" class="nav-link ${activeNav === "admin" ? "active" : ""}" title="Manage users, invites, providers, MCP tools, and audit logs">Admin Settings</a>` : ""}
+      `;
+    }
 
     headerEl.innerHTML = `
       <div class="topbar-left">
-        <span class="brand-badge">AODLF</span>
-        <strong>${esc(org.org_name)}</strong>
+        <a href="/me" class="brand-lockup" style="text-decoration:none;color:inherit;" title="Go to your profile (/me)">
+          ${renderThemeIcon("logo-512", "AODLF", "brand-logo-img")}
+          <div class="brand-text-group">
+            <span class="brand-full-name" title="Automated Open-Domain Learning Framework">Automated Open-Domain Learning Framework</span>
+            <span class="brand-org-sub" title="Organization: ${esc(org.org_name)}">${esc(org.org_name)}</span>
+          </div>
+        </a>
         <nav class="main-nav">
           ${navHtml}
         </nav>
       </div>
       <div class="topbar-right">
-        ${isPending ? `<span class="pill pill-warn">Pending Approval</span>` : ""}
         ${createThemeToggleHtml()}
-        <a href="/me" class="pill topbar-user-pill ${activeNav === "me" ? "active" : ""}" title="View profile (${esc(user.email || "")})">${esc(user.display_name)} · ${esc(user.role_label || `L${user.access_level}`)} (L${esc(user.access_level)})</a>
-        <button type="button" id="logout-btn" class="btn btn-secondary btn-sm">Sign Out</button>
+        <a href="/me" class="pill topbar-user-pill ${activeNav === "me" ? "active" : ""}" title="${isPending ? "Account pending administrator approval — " : ""}View profile (${esc(user.email || "")}) — ${esc(user.role_label || `L${user.access_level}`)}">${isPending ? `<span class="status-dot status-dot-pending" aria-label="Pending approval" title="Account pending administrator approval"></span>` : ""}${esc(user.display_name)} · ${esc(user.role_label || `L${user.access_level}`)} (L${esc(user.access_level)})</a>
+        <button type="button" id="logout-btn" class="btn btn-secondary btn-sm" title="End your current session and return to Sign In">Sign Out</button>
       </div>
     `;
     bindThemeToggles(headerEl);
@@ -350,7 +438,38 @@ export function renderTopbar(activeNav, user, org) {
   }
 
   if (bannerEl) {
-    bannerEl.textContent = org.monitoring_notice || "";
+    const noticeText = (org.monitoring_notice || "").trim();
+    const localKey = user && user.id ? `aodlf_notice_dismissed_${user.id}` : null;
+    const locallyDismissed = localKey ? localStorage.getItem(localKey) === "1" : false;
+    const shouldShow = Boolean(
+      noticeText &&
+      user.status === "active" &&
+      !user.monitoring_notice_seen &&
+      !locallyDismissed
+    );
+
+    if (shouldShow) {
+      bannerEl.classList.remove("hidden");
+      bannerEl.innerHTML = `
+        <span class="monitoring-bar-text">${esc(noticeText)}</span>
+        <button type="button" class="monitoring-dismiss-btn" id="dismiss-monitoring-banner-btn" aria-label="Dismiss monitoring notice" title="Dismiss notice (won't show again)">✕</button>
+      `;
+      const dismissBtn = document.getElementById("dismiss-monitoring-banner-btn");
+      if (dismissBtn) {
+        dismissBtn.addEventListener("click", async () => {
+          bannerEl.classList.add("hidden");
+          if (localKey) localStorage.setItem(localKey, "1");
+          try {
+            await apiFetch("/api/auth/me/dismiss-notice", { method: "POST" });
+          } catch {
+            // localStorage fallback already set
+          }
+        });
+      }
+    } else {
+      bannerEl.classList.add("hidden");
+      bannerEl.innerHTML = "";
+    }
   }
 }
 
@@ -365,9 +484,13 @@ export async function bootstrapAuthenticatedPage(activeNav) {
     return null;
   }
   if (activeNav === "admin" && Number(me.user.access_level) !== 1) {
+    window.location.href = "/me";
+    return null;
+  }
+  if (activeNav === "generate-material" && !me.can_generate_material) {
     window.location.href = "/classroom";
     return null;
   }
-  renderTopbar(activeNav, me.user, me.org);
+  renderTopbar(activeNav, me.user, me.org, { canGenerateMaterial: Boolean(me.can_generate_material) });
   return me;
 }

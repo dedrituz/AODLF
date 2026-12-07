@@ -4,20 +4,23 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Research — AODLF</title>
+  <link rel="icon" href="/favicon.ico" sizes="any" />
+  <link rel="icon" type="image/png" href="/static/assets/icons/light-logo-512.png" media="(prefers-color-scheme: light)" />
+  <link rel="icon" type="image/png" href="/static/assets/icons/dark-logo-512.png" media="(prefers-color-scheme: dark)" />
+  <link rel="apple-touch-icon" href="/static/assets/apple-touch-icon.png" />
   <script>(function(){try{var t=localStorage.getItem("aodlf_theme");if(t!=="light"&&t!=="dark"){t=window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";}document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
-  <link rel="stylesheet" href="/static/css/app.css?v=0.4.2" />
+  <link rel="stylesheet" href="/static/css/app.css?v=0.4.3" />
 </head>
 <body>
   <section class="app-shell">
     <header id="app-topbar" class="topbar"></header>
-    <div id="monitoring-banner" class="monitoring-bar"></div>
+    <div id="monitoring-banner" class="monitoring-bar hidden"></div>
 
     <main class="workspace-layout">
       <aside class="sidebar">
         <div class="sidebar-actions">
-          <button type="button" id="new-classroom-btn" class="btn btn-primary btn-sm hidden">+ Classroom</button>
-          <button type="button" id="new-chat-btn" class="btn btn-primary btn-sm">+ New Research Chat</button>
-          <button type="button" id="new-workspace-btn" class="btn btn-secondary btn-sm">+ Workspace</button>
+          <button type="button" id="new-chat-btn" class="btn btn-primary btn-sm" title="Start a new open-domain research conversation">+ New Research Chat</button>
+          <button type="button" id="new-workspace-btn" class="btn btn-secondary btn-sm" title="Create a sidebar folder to organize conversations">+ Workspace</button>
         </div>
         <div id="sidebar-mode-hint" class="sidebar-hint muted small">
           Research chats stay isolated and open-domain in Research Mode.
@@ -27,45 +30,35 @@
 
       <section class="chat-panel">
         <div id="mode-banner" class="mode-banner mode-research">
-          <span class="pill pill-research">Research Mode</span>
+          <span class="pill pill-research" title="Research Mode: open-domain inquiry"><img src="/static/assets/icons/light-research.png" alt="" class="ui-icon theme-icon-light" /><img src="/static/assets/icons/dark-research.png" alt="" class="ui-icon theme-icon-dark" /> Research Mode</span>
           <span class="small">Open-domain inquiry &amp; deep research workspace. Borrow from linked Repositories or attach files directly.</span>
         </div>
 
         <div id="no-chat-selected" class="empty-state">
           <h2 id="empty-state-title">No Research Chat Selected</h2>
           <p id="empty-state-desc" class="muted">Create or select a Research chat from the left sidebar for open-domain inquiry.</p>
-          <button type="button" id="empty-new-chat-btn" class="btn btn-primary" style="margin-top:12px;">+ New Research Chat</button>
+          <button type="button" id="empty-new-chat-btn" class="btn btn-primary" style="margin-top:12px;" title="Create a new Research chat">+ New Research Chat</button>
         </div>
 
         <div id="active-chat-container" class="chat-container hidden">
           <div class="chat-header">
             <div class="chat-title-group">
-              <button type="button" id="chat-back-btn" class="btn btn-secondary btn-sm hidden">← Back</button>
+              <button type="button" id="chat-back-btn" class="btn btn-secondary btn-sm hidden" title="Return to Research overview">← Back</button>
               <h2 id="active-chat-title">New Research Chat</h2>
-              <button type="button" id="chat-rename-btn" class="icon-btn" title="Rename Chat">✎</button>
-              <button type="button" id="chat-duplicate-btn" class="icon-btn" title="Duplicate Chat">⧉</button>
-              <span id="active-chat-mode-badge" class="pill pill-research">Research</span>
+              <button type="button" id="chat-rename-btn" class="icon-btn" title="Rename this conversation">✎</button>
+              <button type="button" id="chat-duplicate-btn" class="icon-btn" title="Create a copy of this conversation">⧉</button>
+              <span id="active-chat-mode-badge" class="pill pill-research" title="Active learning mode">Research</span>
             </div>
             <div class="chat-controls">
-              <select id="chat-workspace-select" title="Workspace Folder">
+              <select id="chat-workspace-select" title="Assign conversation to a sidebar workspace folder">
                 <option value="">Unassigned</option>
               </select>
-              <select id="chat-provider-select" title="Server Inference Provider">
-                <option value="">Select Provider</option>
-              </select>
-              <span id="chat-provider-status" class="pill small hidden"></span>
-              <select id="chat-model-select" title="Model Selection">
-                <option value="">Auto (Smart Routing)</option>
-              </select>
-              <button type="button" id="chat-link-repo-btn" class="btn btn-secondary btn-sm">📦 Link Repo</button>
-              <button type="button" id="chat-rag-btn" class="btn btn-secondary btn-sm">RAG</button>
-              <button type="button" id="chat-compact-btn" class="btn btn-secondary btn-sm">Compact</button>
+              <button type="button" id="chat-compact-btn" class="btn btn-secondary btn-sm" title="Summarize older conversation turns to free context window tokens">Compact</button>
             </div>
           </div>
 
           <div id="chat-info-strip" class="info-strip hidden"></div>
           <div id="chat-repos-bar" class="repo-bar hidden"></div>
-          <div id="chat-attachments-bar" class="attachments-bar hidden"></div>
           <div id="chat-messages" class="chat-messages"></div>
 
           <form id="chat-composer" class="chat-composer">
@@ -75,29 +68,46 @@
               accept=".pdf,.docx,.txt,.md,.json,.csv,.py,.html,.js,.ts,.c,.cpp,.rs,.go,.yaml,.yml,.png,.jpg,.jpeg,.webp,.bmp,.gif,.tiff"
               class="hidden"
             />
-            <div class="attach-row">
-              <button type="button" id="chat-attach-btn" class="btn btn-secondary btn-sm">📎 Attach to Message</button>
-              <button type="button" id="chat-upload-rag-btn" class="btn btn-secondary btn-sm">📚 Upload &amp; Index to RAG</button>
-              <button type="button" id="chat-web-search-btn" class="btn btn-secondary btn-sm">🌐 Web Search: Off</button>
-              <span id="staged-attachment-chip" class="staged-chip hidden"></span>
-            </div>
+            <div id="staged-attachments-row" class="staged-attachments-row hidden"></div>
             <div class="prompt-row">
               <div class="prompt-field-box" id="prompt-field-box">
                 <div id="reply-context-bar" class="reply-context-bar hidden"></div>
                 <textarea
                   id="chat-prompt-input"
-                  rows="2"
+                  rows="3"
                   placeholder="Ask a research question... (Enter to send, Shift+Enter for newline)"
                 ></textarea>
               </div>
-              <button type="button" id="chat-stop-btn" class="btn btn-danger hidden">■ Stop</button>
-              <button type="submit" id="chat-send-btn" class="btn btn-primary">Send</button>
+            </div>
+            <div class="composer-bottom-row">
+              <div class="composer-tools-left">
+                <div class="provider-select-wrap">
+                  <span id="chat-provider-dot" class="status-dot status-dot-offline" title="No provider connected" role="status" aria-label="Provider connection status"></span>
+                  <select id="chat-provider-select" title="Server Inference Provider">
+                    <option value="">Select Provider</option>
+                  </select>
+                </div>
+                <select id="chat-model-select" title="Model Selection (Auto uses Smart Routing)">
+                  <option value="">Auto (Smart Routing)</option>
+                </select>
+                <div class="attach-dropdown-wrap" id="chat-attach-dropdown-wrap">
+                  <button type="button" id="chat-attach-dropdown-btn" class="btn btn-secondary btn-sm" title="Attach or manage uploaded files in this conversation" aria-haspopup="true" aria-expanded="false">📎 Files ▾</button>
+                  <div id="chat-files-dropdown" class="files-dropdown hidden" role="menu"></div>
+                </div>
+                <button type="button" id="chat-upload-rag-btn" class="btn btn-secondary btn-sm" title="Upload a new file and immediately index it into conversation RAG">📚 Upload to RAG</button>
+                <button type="button" id="chat-link-repo-btn" class="btn btn-secondary btn-sm" title="Link a shared repository to retrieve its indexed documents in this chat">📦 Link Repo</button>
+                <button type="button" id="chat-web-search-btn" class="btn btn-secondary btn-sm" title="Toggle web search for tool-capable models"><img src="/static/assets/icons/light-web-search.png" alt="" class="ui-icon theme-icon-light" /><img src="/static/assets/icons/dark-web-search.png" alt="" class="ui-icon theme-icon-dark" /><span>Web Search: Off</span></button>
+              </div>
+              <div class="composer-tools-right">
+                <button type="button" id="chat-stop-btn" class="btn btn-danger btn-sm hidden" title="Stop generating response">■ Stop</button>
+                <button type="submit" id="chat-send-btn" class="btn btn-primary btn-sm" title="Send message (Enter)">Send</button>
+              </div>
             </div>
           </form>
         </div>
       </section>
     </main>
   </section>
-  <script type="module" src="/static/js/page-research.js?v=0.4.2"></script>
+  <script type="module" src="/static/js/page-research.js?v=0.4.3"></script>
 </body>
 </html>

@@ -23,4 +23,5 @@ sse_starlette
 torch
 uvicorn
 chromadb
+fpdf2
 rank_bm25

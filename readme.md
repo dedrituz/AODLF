@@ -1,6 +1,6 @@
 # AODLF — Automated Open-Domain Learning Framework
 
-> **v0.4.2** · Python · FastAPI · Multi-Page Web UI · Hybrid RAG (ChromaDB) · MCP · Multi-Provider AI Server
+> **v0.4.3** · Python · FastAPI · Multi-Page Web UI · Hybrid RAG (ChromaDB) · MCP · Multi-Provider AI Server
 
 An organization-scoped, server-hosted AI learning and research platform. All inference connections, document processing, RAG indexing, RBAC authentication, and MCP tool execution run strictly server-side, exposed through a localhost/Tailscale FastAPI backend, a multi-page vanilla web interface, and a server-only Level 0 Root control CLI.
 
@@ -25,9 +25,10 @@ AODLF combines strict curriculum-grounded study (**Classroom Mode**) with open-d
 - **Account Suspension & Non-Destructive Deletion**
   - Suspended accounts are blocked from login (`HTTP 403 ACCOUNT_SUSPENDED`) and API access, redirected to `/suspended` with their suspension reason, and notified via SMTP/audit log.
   - Deleting a user preserves server data by default; admins/root can permanently purge retained chats, personal repositories, workspaces, and RAG/upload files in a separate explicit step.
-- **Multi-Page Web UI (Zero External CDNs)**
-  - Dedicated pages: `/login`, `/suspended`, `/classroom`, `/repositories`, `/research`, `/admin` (with `/` redirecting to `/classroom`, or `/?invite=...` to `/login?invite=...`).
-  - Clean in-page modals (`showFormModal`, `showConfirmModal`, `showDuplicateNameModal`), Mode-tailored left sidebar (headerless recent chats + expandable classroom dropdowns in Classroom Mode; pinned top workspaces with 3-chat collapse/expand in-place above unassigned chats in Research Mode), inline active-typing SSE streaming, `< x/y >` conversation branching, message action menus (Edit, Resend, Regenerate, Copy, Fork Chat, Recursive Delete), highlight-to-reply quote bar, full chat duplication, and duplicate-name collision checks.
+- **Multi-Page Web UI (Zero External CDNs, Self-Hosted Assets)**
+  - Dedicated pages: `/login`, `/me`, `/suspended`, `/classroom`, `/repositories`, `/research`, `/admin` (with `/` and post-login redirecting to `/me`, `/?invite=...` to `/login?invite=...`, and `/suspended` strictly gated to actual suspended accounts).
+  - Self-hosted variable WOFF2 typography (`Plus Jakarta Sans`, `JetBrains Mono`), Light/Dark branding & icons, dismissible one-time monitoring banner, seamless browser Back/Forward (`popstate`) history inside modes, interactive hover details, and custom right-click context menus.
+  - Streamlined chat composer with expanded prompt box, bottom provider/model controls with hoverable red/green provider connection dot, multi-file attachment/mention dropdown (6 most recent files + always-available File Manager modal with filled/empty selection boxes and immutable RAG status), inline active-typing SSE streaming, `< x/y >` conversation branching, message action menus, highlight-to-reply quote bar, full chat duplication, and duplicate-name collision checks.
 - **Classrooms, Repositories & Index-Once `ScopedRAGPool`**
   - Classroom and Repository attachments are chunked and embedded **once** into isolated scope SQLite stores (`data/rag_classrooms/*.db`, `data/rag_repos/*.db`) and shared across linked chats via `extra_rag_contexts`, filtering by `visible` / `hidden` status and user permissions (`owner` / `edit` / `view`).
   - Member-created (`L3`) non-org Repositories are blocked (`403`) from being linked into another user's classroom while remaining usable in the member's own chats and member-created classrooms.
@@ -38,7 +39,7 @@ AODLF combines strict curriculum-grounded study (**Classroom Mode**) with open-d
 - **Web Search MCP (`mcp` 2.x stdio)**
   - Extensible `MCPClientManager` running [web_search_server.py](server/mcp/servers/web_search_server.py) over stdio with two tools: `web_search` (DuckDuckGo via `ddgs`) and SSRF-hardened `fetch_webpage` (blocking localhost/private/link-local IPs). Toggleable per composer turn (`🌐 Web Search: On/Off`) with persisted `Web Sources` citations.
 - **Declarative Tailscale Funneling**
-	- Server manages background proxy lifecycle via configuration in .env, ensuring automatic cleanup on shutdown.
+  - Server manages background `tailscale funnel` lifecycle via `.env` (`AODLF_FUNNEL_ENABLED=true`), printing the public Funnel URL automatically during `aodlf start -d`, displaying it in `aodlf status`, and cleaning up on shutdown.
 
 ---
 
@@ -130,10 +131,10 @@ Open `http://127.0.0.1:22489` in your browser (sign in at `/login`; Swagger API 
 
 ---
 
-## Server Pages & Key API Endpoints (`v0.4.2`)
+## Server Pages & Key API Endpoints (`v0.4.3`)
 
-- **Web Pages**: `/` (`302` redirect), `/login`, `/me`, `/suspended`, `/classroom`, `/repositories`, `/research`, `/admin`
-- **Health & Auth**: `/health` (`{"status": "online", "framework": "AODLF", "version": "0.4.2"}`), `/api/auth/org`, `/api/auth/invite/{token}`, `/api/auth/register`, `/api/auth/login`, `/api/auth/me`, `/api/auth/logout`
+- **Web Pages**: `/` (`302` → `/me`, or `/?invite=...` → `/login?invite=...`), `/login`, `/me`, `/suspended` (strictly gated), `/classroom`, `/repositories`, `/research`, `/admin`
+- **Health & Auth**: `/health` (`{"status": "online", "framework": "AODLF", "version": "0.4.3"}`), `/api/auth/org`, `/api/auth/invite/{token}`, `/api/auth/register`, `/api/auth/login`, `/api/auth/me`, `/api/auth/me/dismiss-notice`, `/api/auth/logout`
 - **Workspaces & Classrooms**: `/api/workspaces/*`, `/api/classrooms/*` (join by code, members, posts + AI draft, visible/hidden attachments, linked repositories)
 - **Repositories**: `/api/repositories/*` (CRUD, `owner`/`edit`/`view` ACLs, visible/hidden attachments)
 - **Chats, Branching, RAG & Streaming**: `/api/chats/*`, `PATCH /api/chats/{id}/branches/select`, `DELETE /api/chats/{id}/messages/{mid}`, `POST /api/chats/{id}/fork`, `POST /api/chats/{id}/duplicate`, `/api/chats/{id}/repositories`, `/api/chats/{id}/attachments`, `/api/chats/{id}/rag/status`, `/api/chats/{id}/rag/ingest`, `/api/chats/{id}/compact`, `/api/chats/{id}/images`, `POST /api/chats/{id}/stream` (6-event SSE with disconnect cancellation, branching turns, & Admin-gated native MCP tool calling)
@@ -178,6 +179,15 @@ Providers, API keys, and `DEFAULT_PROVIDER` can also be updated or disabled live
 ---
 
 ## Project Status
+
+### Implemented in v0.4.3
+- **Generate Material Workspace & Classroom Course Material Tab**: Added `/generate-material` (gated to owners/moderators of classrooms with uploaded/linked resources), scrollable source selection (repositories first, independent files second + draft uploads), generation log with multi-tab pop-up editor, Classroom **Course Material** tab, `fpdf2` PDF download for generated assignments & revision notes, assignment submissions & numeric grading, single-attempt MCQ quizzes with manual override & result release, flash card tiles with fade-in/out Hide/Unhide, and Classroom pedagogical/confidentiality safeguards.
+- **UX, Reactive Controls & Bug Fixes**: Fixed `HybridVectorStore.clear_documents` deletion crash, active status for invited users, separate Invite URL/Token local log (`data/invites_log.json`), classroom unread notification badges, A–Z default sorting + filters, reactive resource upload/visibility/delete states, deferred delete selection boxes in Conversation File Menu, and sectioned Classroom conversation file picker.
+- **Self-Hosted Web Assets & Theme Polish**: Added subsetted variable WOFF2 fonts (`Plus Jakarta Sans`, `JetBrains Mono`), Light/Dark branding & icons, and non-overlapping radial-masked halftone backdrop. Removed pending/suspended logos and added yellow status dots next to pending account names.
+- **Default `/me` Landing, `/suspended` Gating & One-Time Notice**: `/` and post-auth redirects land on `/me`; `/suspended` redirects unauthorized or non-suspended users; `#monitoring-banner` is dismissible once per user (`POST /api/auth/me/dismiss-notice`).
+- **In-Mode `popstate` History & Classroom UX**: Browser Back/Forward updates views without refreshing inside Classroom, Research, Repositories, and Admin; Classroom sidebar groups `+ Workspace` & `+ Chat` below `"Independent Conversations"`; `+` icons are SVG-centered; **Ask AI to Draft** uses the simplest generative model, generates both title & notice, and previews them in-modal before **Continue**.
+- **Redesigned Chat Composer, Multi-File Dropdown & File Manager**: Expanded prompt box, bottom provider/model controls with red/green status dot, `📎 Files ▾` dropdown (6 recent files with filled/empty boxes, `✕` delete, and `Open file menu`), unified File Manager modal (Attach & immutable RAG boxes + `Apply changes`), hover tooltips, and custom right-click context menus.
+- **Tailscale Funnel URL Reporting**: `aodlf start -d` prints the `tailscale funnel` output and public HTTPS URL, and `aodlf status` displays `Public URL`.
 
 ### Implemented in v0.4.2
 - **Phase 1 — ChromaDB Vector Store**: Migrated `HybridVectorStore` to `chromadb.PersistentClient` + `BM25Okapi` hybrid search (Dense Cosine + Okapi BM25 + RRF).

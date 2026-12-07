@@ -4,14 +4,25 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Sign In — AODLF</title>
+  <link rel="icon" href="/favicon.ico" sizes="any" />
+  <link rel="icon" type="image/png" href="/static/assets/icons/light-logo-512.png" media="(prefers-color-scheme: light)" />
+  <link rel="icon" type="image/png" href="/static/assets/icons/dark-logo-512.png" media="(prefers-color-scheme: dark)" />
+  <link rel="apple-touch-icon" href="/static/assets/apple-touch-icon.png" />
   <script>(function(){try{var t=localStorage.getItem("aodlf_theme");if(t!=="light"&&t!=="dark"){t=window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";}document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
-  <link rel="stylesheet" href="/static/css/app.css?v=0.4.2" />
+  <link rel="stylesheet" href="/static/css/app.css?v=0.4.3" />
 </head>
 <body>
   <section class="centered-shell">
     <div class="card auth-card">
       <div class="brand-header">
-        <span class="brand-badge">AODLF v0.4.2</span>
+        <div class="brand-lockup" style="margin-bottom:8px;">
+          <img src="/static/assets/icons/light-logo-512.png" alt="AODLF" class="brand-logo-lg theme-icon-light" />
+          <img src="/static/assets/icons/dark-logo-512.png" alt="AODLF" class="brand-logo-lg theme-icon-dark" />
+          <div class="brand-text-group">
+            <span class="brand-hero-name">Automated Open-Domain Learning Framework</span>
+            <span class="small muted">v0.4.3</span>
+          </div>
+        </div>
         <h1 id="auth-org-name">AODLF Organization</h1>
         <p class="muted">Sign in to access Classrooms, Repositories, and Research.</p>
       </div>
@@ -59,6 +70,6 @@
       </form>
     </div>
   </section>
-  <script type="module" src="/static/js/page-login.js?v=0.4.2"></script>
+  <script type="module" src="/static/js/page-login.js?v=0.4.3"></script>
 </body>
 </html>

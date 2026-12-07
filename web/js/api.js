@@ -25,6 +25,10 @@ export function saveSuspendedDetail(detailObj) {
   sessionStorage.setItem(SUSPENDED_STORAGE_KEY, JSON.stringify(detailObj || {}));
 }
 
+export function clearSuspendedDetail() {
+  sessionStorage.removeItem(SUSPENDED_STORAGE_KEY);
+}
+
 export function readSuspendedDetail() {
   try {
     const raw = sessionStorage.getItem(SUSPENDED_STORAGE_KEY);

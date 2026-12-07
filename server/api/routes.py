@@ -1,5 +1,5 @@
 ﻿"""
-FastAPI REST, SSE, and Web UI Application Routes for the AODLF Server (v0.4.2).
+FastAPI REST, SSE, and Web UI Application Routes for the AODLF Server (v0.4.3).
 """
 
 from contextlib import asynccontextmanager
@@ -13,7 +13,7 @@ import uuid
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
@@ -26,7 +26,7 @@ from server.auth.dependencies import (
     get_current_user_allow_pending,
     require_admin,
 )
-from server.auth.notifier import Notifier
+from server.auth.notifier import Notifier, record_invite_log
 from server.auth.security import (
     create_access_token,
     dummy_verify,
@@ -47,7 +47,16 @@ from server.config.settings import (
     RAG_TOP_K_DOC_CHUNKS,
     WEB_DIR,
 )
+from server.core.material_generator import (
+    MaterialGenerationError,
+    MaterialGenerator,
+    material_to_safe_rag_text,
+    normalize_flashcards_content,
+    normalize_quiz_content,
+    strip_quiz_answers,
+)
 from server.core.orchestrator import BackendOrchestrator
+from server.core.pdf_renderer import render_markdown_to_pdf
 from server.db.database import Database, _UNSET
 from server.mcp import MCPClientManager
 from server.multimodal.context_formatter import AnnotatedContextObject
@@ -256,7 +265,47 @@ class ScopedRAGPool:
             report = await self.ingest_attachment(scope_type, scope_id, att)
             if report and report.doc_id not in doc_ids:
                 doc_ids.append(report.doc_id)
+        if scope_type == "classroom":
+            mats = self.db.list_classroom_materials(scope_id, include_hidden=include_hidden)
+            for mat in mats:
+                doc_id = mat.get("rag_doc_id")
+                if doc_id and doc_id in rag_engine.session_documents:
+                    if doc_id not in doc_ids:
+                        doc_ids.append(doc_id)
+                    continue
+                report = await self.ingest_material(scope_id, mat)
+                if report and report.doc_id not in doc_ids:
+                    doc_ids.append(report.doc_id)
         return doc_ids
+
+    async def ingest_material(
+        self,
+        classroom_id: str,
+        mat: Dict[str, Any],
+    ) -> Optional[Any]:
+        rag_engine = self.get("classroom", classroom_id)
+        safe_text = material_to_safe_rag_text(mat)
+        if not safe_text.strip():
+            return None
+        source_label = f"[Material: {mat.get('material_type', 'material')}] {mat.get('title', 'Material')}"
+        ctx = AnnotatedContextObject(
+            type="document_context",
+            source=f"material://{mat['id']}/{mat.get('title', 'material')}",
+            method="RAG",
+            confidence=1.0,
+            content=safe_text,
+            metadata={
+                "file_name": source_label,
+                "material_id": mat["id"],
+                "material_type": mat.get("material_type"),
+                "scope_type": "classroom",
+                "scope_id": classroom_id,
+            },
+        )
+        report = await rag_engine.ingest_document(ctx)
+        if report:
+            self.db.set_course_material_rag_doc_id(mat["id"], report.doc_id)
+        return report
 
     async def retrieve_for_scope(
         self,
@@ -288,6 +337,10 @@ class ScopedRAGPool:
         remaining = self.db.list_attachments(scope_type, scope_id, include_hidden=True)
         if any(a.get("rag_doc_id") == doc_id for a in remaining):
             return
+        if scope_type == "classroom":
+            mats = self.db.list_classroom_materials(scope_id, include_hidden=True)
+            if any(m.get("rag_doc_id") == doc_id for m in mats):
+                return
         rag_engine = self.get(scope_type, scope_id)
         rag_engine.session_documents.pop(doc_id, None)
         rag_engine.store.clear_documents(doc_ids=[doc_id], delete_persistent=True)
@@ -328,6 +381,8 @@ def create_app(
     uploads_dir: Optional[Path] = None,
     repo_rag_dir: Optional[Path] = None,
     classroom_rag_dir: Optional[Path] = None,
+    materials_dir: Optional[Path] = None,
+    submissions_dir: Optional[Path] = None,
     env_path: Optional[Path] = None,
 ) -> FastAPI:
     env_manager = EnvManager(env_path=env_path)
@@ -338,10 +393,13 @@ def create_app(
         uploads_dir=uploads_dir,
         repo_rag_dir=repo_rag_dir,
         classroom_rag_dir=classroom_rag_dir,
+        materials_dir=materials_dir,
+        submissions_dir=submissions_dir,
     )
     provider_manager = ProviderManager(env_manager=env_manager)
     chat_pool = ChatOrchestratorPool(db=db, provider_manager=provider_manager)
     scoped_rag_pool = ScopedRAGPool(db=db)
+    material_generator = MaterialGenerator(provider_manager=provider_manager)
     mcp_manager = MCPClientManager()
 
     @asynccontextmanager
@@ -364,6 +422,7 @@ def create_app(
     application.state.provider_manager = provider_manager
     application.state.chat_pool = chat_pool
     application.state.scoped_rag_pool = scoped_rag_pool
+    application.state.material_generator = material_generator
     application.state.mcp_manager = mcp_manager
 
     application.add_middleware(
@@ -373,6 +432,13 @@ def create_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @application.middleware("http")
+    async def static_no_cache_middleware(request: Request, call_next):
+        response = await call_next(request)
+        if request.url.path.startswith("/static/js/") or request.url.path.startswith("/static/css/"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
 
     if WEB_DIR.exists():
         application.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
@@ -478,6 +544,8 @@ def create_app(
     class ChatStreamRequest(BaseModel):
         prompt: str
         attachment_id: Optional[str] = None
+        attachment_ids: Optional[List[str]] = None
+        selected_context_refs: Optional[List[Dict[str, str]]] = None
         attached_file_path: Optional[str] = None
         provider_id: Optional[str] = None
         model_override: Optional[str] = None
@@ -500,6 +568,33 @@ def create_app(
     class RagIngestRequest(BaseModel):
         attachment_id: Optional[str] = None
         file_path: Optional[str] = None
+        source_type: Optional[str] = None
+        source_id: Optional[str] = None
+        item_id: Optional[str] = None
+
+    class MaterialUpdateRequest(BaseModel):
+        title: Optional[str] = None
+        visibility: Optional[str] = None
+        max_marks: Optional[float] = None
+        clear_max_marks: bool = False
+        results_released: Optional[bool] = None
+        markdown_content: Optional[str] = None
+        content_json: Optional[Dict[str, Any]] = None
+
+    class AssignmentGradeRequest(BaseModel):
+        score: float
+        max_marks_override: Optional[float] = None
+        feedback: Optional[str] = None
+
+    class QuizSubmitRequest(BaseModel):
+        answers: Dict[str, int] = Field(default_factory=dict)
+
+    class QuizAttemptGradeRequest(BaseModel):
+        override_score: Optional[float] = None
+        question_overrides: Optional[Dict[str, Any]] = None
+
+    class QuizReleaseRequest(BaseModel):
+        results_released: bool
 
     class PromoteImageRequest(BaseModel):
         identifier: str
@@ -567,6 +662,99 @@ def create_app(
             "visibility": att.get("visibility", "visible"),
             "created_at": att["created_at"],
         }
+
+    def _sanitize_material_for_user(
+        mat: Dict[str, Any],
+        is_manager: bool,
+        student_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        out = {
+            "id": mat["id"],
+            "classroom_id": mat["classroom_id"],
+            "creator_id": mat["creator_id"],
+            "creator_name": mat.get("creator_name"),
+            "creator_email": mat.get("creator_email"),
+            "title": mat["title"],
+            "material_type": mat["material_type"],
+            "source_origin": mat.get("source_origin", "generated"),
+            "visibility": mat.get("visibility", "hidden"),
+            "original_filename": mat.get("original_filename"),
+            "content_type": mat.get("content_type"),
+            "max_marks": mat.get("max_marks"),
+            "results_released": bool(mat.get("results_released")),
+            "rag_indexed": bool(mat.get("rag_indexed")),
+            "downloadable": mat.get("material_type") in ("assignment", "revision_notes"),
+            "created_at": mat["created_at"],
+            "updated_at": mat["updated_at"],
+        }
+        if is_manager:
+            out["provider_id"] = mat.get("provider_id")
+            out["model_id"] = mat.get("model_id")
+            out["prompt_instructions"] = mat.get("prompt_instructions")
+            out["source_files"] = mat.get("source_files") or []
+            out["submission_count"] = mat.get("submission_count", 0)
+            out["response_count"] = mat.get("response_count", 0)
+            out["content"] = mat.get("content")
+            return out
+
+        # Non-manager view: never expose prompt instructions or unreleased quiz answers
+        if mat["material_type"] == "quiz":
+            attempt = db.get_student_quiz_attempt(mat["id"], student_id) if student_id else None
+            if attempt and out["results_released"]:
+                out["content"] = mat.get("content")
+            else:
+                out["content"] = strip_quiz_answers(mat.get("content"))
+        elif mat["material_type"] == "flashcards":
+            out["content"] = mat.get("content")
+        else:
+            out["content"] = None
+
+        if student_id:
+            if mat["material_type"] == "assignment":
+                sub = db.get_student_assignment_submission(mat["id"], student_id)
+                out["my_submission"] = (
+                    {
+                        "id": sub["id"],
+                        "original_filename": sub["original_filename"],
+                        "size_bytes": sub["size_bytes"],
+                        "score": sub.get("score"),
+                        "max_marks_override": sub.get("max_marks_override"),
+                        "feedback": sub.get("feedback", ""),
+                        "graded_at": sub.get("graded_at"),
+                        "submitted_at": sub["submitted_at"],
+                        "updated_at": sub["updated_at"],
+                    }
+                    if sub
+                    else None
+                )
+            elif mat["material_type"] == "quiz":
+                attempt = db.get_student_quiz_attempt(mat["id"], student_id)
+                if attempt:
+                    att_view: Dict[str, Any] = {
+                        "id": attempt["id"],
+                        "submitted_at": attempt["submitted_at"],
+                        "answers": attempt.get("answers", {}),
+                        "results_released": out["results_released"],
+                    }
+                    if out["results_released"]:
+                        att_view["score"] = attempt.get("effective_score", 0)
+                        att_view["max_score"] = attempt.get("max_score", 0)
+                        att_view["question_overrides"] = attempt.get("question_overrides", {})
+                    out["my_attempt"] = att_view
+                else:
+                    out["my_attempt"] = None
+        return out
+
+    def _read_material_markdown(mat: Dict[str, Any]) -> Optional[str]:
+        if mat.get("source_origin") != "generated" or mat.get("material_type") not in ("assignment", "revision_notes"):
+            return None
+        sp = mat.get("stored_path")
+        if sp and Path(sp).exists():
+            try:
+                return Path(sp).read_text(encoding="utf-8")
+            except Exception:
+                return ""
+        return ""
 
     def _require_classroom_member(
         classroom_id: str,
@@ -824,11 +1012,18 @@ def create_app(
             return JSONResponse({"framework": "AODLF", "version": __version__, "detail": f"Page '{filename}' not found."})
         return FileResponse(str(page_path))
 
+    @application.get("/favicon.ico", include_in_schema=False)
+    async def serve_favicon():
+        ico_path = WEB_DIR / "assets" / "favicon.ico"
+        if ico_path.exists():
+            return FileResponse(str(ico_path), media_type="image/x-icon")
+        return JSONResponse({"detail": "Favicon not found."}, status_code=404)
+
     @application.get("/", include_in_schema=False)
     async def serve_web_root(invite: Optional[str] = Query(default=None)):
         if invite:
             return RedirectResponse(url=f"/login?invite={invite}", status_code=302)
-        return RedirectResponse(url="/classroom", status_code=302)
+        return RedirectResponse(url="/me", status_code=302)
 
     @application.get("/login", include_in_schema=False)
     async def serve_login_page():
@@ -861,6 +1056,11 @@ def create_app(
     @application.get("/admin/{subpath:path}", include_in_schema=False)
     async def serve_admin_page(subpath: str = ""):
         return _serve_page("admin.html")
+
+    @application.get("/generate-material", include_in_schema=False)
+    @application.get("/generate-material/{subpath:path}", include_in_schema=False)
+    async def serve_generate_material_page(subpath: str = ""):
+        return _serve_page("generate_material.html")
 
     @application.get("/health")
     async def health_check():
@@ -928,7 +1128,7 @@ def create_app(
                 display_name=req.display_name,
                 password_hash=pw_hash,
                 access_level=target_level,
-                status='pending',
+                status='active' if invite_record else 'pending',
             )
         except ValueError as ve:
             raise HTTPException(status_code=400, detail=str(ve))
@@ -1050,7 +1250,20 @@ def create_app(
     @application.get("/api/auth/me")
     async def get_me(user: Dict[str, Any] = Depends(get_current_user_allow_pending)):
         org = db.get_org_settings()
-        return {"user": sanitize_user(user, org["role_labels"]), "org": org}
+        can_gen = False
+        if user.get("status") == "active":
+            can_gen = db.user_can_generate_material(user["id"])
+        return {
+            "user": sanitize_user(user, org["role_labels"]),
+            "org": org,
+            "can_generate_material": can_gen,
+        }
+
+    @application.post("/api/auth/me/dismiss-notice")
+    async def dismiss_monitoring_notice(user: Dict[str, Any] = Depends(get_current_user)):
+        updated = db.dismiss_monitoring_notice(user["id"]) or user
+        org = db.get_org_settings()
+        return {"ok": True, "user": sanitize_user(updated, org["role_labels"])}
 
     @application.post("/api/auth/logout")
     async def logout_user(user: Dict[str, Any] = Depends(get_current_user_allow_pending)):
@@ -1184,6 +1397,7 @@ def create_app(
     async def get_classroom_detail(classroom_id: str, user: Dict[str, Any] = Depends(get_current_user)):
         cr, mem = _require_classroom_member(classroom_id, user)
         is_manager = mem["member_role"] in ("owner", "moderator")
+        db.mark_classroom_seen(classroom_id, user["id"])
         cr_out = dict(cr)
         if not is_manager:
             cr_out.pop("join_code", None)
@@ -1194,6 +1408,16 @@ def create_app(
             _sanitize_attachment(a)
             for a in db.list_attachments("classroom", classroom_id, include_hidden=is_manager)
         ]
+        raw_materials = db.list_classroom_materials(classroom_id, include_hidden=is_manager)
+        materials = [
+            _sanitize_material_for_user(
+                m,
+                is_manager=is_manager,
+                student_id=None if is_manager else user["id"],
+            )
+            for m in raw_materials
+        ]
+        has_visible_materials = any(m.get("visibility") == "visible" for m in raw_materials)
         chats = db.list_classroom_chats(classroom_id, user["id"])
         return {
             "classroom": cr_out,
@@ -1201,6 +1425,8 @@ def create_app(
             "members": members,
             "posts": posts,
             "resources": resources,
+            "materials": materials,
+            "has_visible_materials": has_visible_materials,
             "chats": chats,
         }
 
@@ -1389,19 +1615,55 @@ def create_app(
         user: Dict[str, Any] = Depends(get_current_user),
     ):
         cr, _mem = _require_classroom_member(classroom_id, user, require_manager=True)
-        provider_id = req.provider_id or "ollama"
-        provider = provider_manager.get_provider(provider_id)
-        if not provider:
-            raise HTTPException(status_code=400, detail=f"Provider '{provider_id}' is not available.")
 
-        target_model = req.model_override
+        # Always select a connected provider and the simplest possible generative model
+        candidate_pids: List[str] = []
+        if req.provider_id:
+            candidate_pids.append(req.provider_id)
+        default_pid = await provider_manager.resolve_default_provider_id()
+        if default_pid and default_pid not in candidate_pids:
+            candidate_pids.append(default_pid)
+        for pid in provider_manager.get_configured_provider_ids():
+            if pid not in candidate_pids:
+                candidate_pids.append(pid)
+
+        chosen_provider_id: Optional[str] = None
+        provider = None
+        models = []
+        for pid in candidate_pids:
+            p = provider_manager.get_provider(pid)
+            if not p:
+                continue
+            try:
+                p_models = await p.list_models()
+            except Exception:
+                continue
+            eligible = [m for m in p_models if SmartModelAssigner.is_eligible_model(m)]
+            if eligible:
+                chosen_provider_id = pid
+                provider = p
+                models = eligible
+                break
+
+        if not provider or not chosen_provider_id or not models:
+            raise HTTPException(
+                status_code=400,
+                detail="No connected LLM provider with an eligible generative model is currently available.",
+            )
+
+        specs = SystemScanner.scan()
+        fast_mem, _ = SmartModelAssigner._compute_memory_budgets(specs)
+        # Prefer non-thinking, smallest/cheapest model possible for fast drafting
+        ranked = sorted(
+            models,
+            key=lambda m: (
+                1 if getattr(m.capabilities, "thinking", False) else 0,
+                SmartModelAssigner._basic_sort_key(m, fast_mem),
+            ),
+        )
+        target_model = ranked[0].id if ranked else SmartModelAssigner.assign_tiers(models, chosen_provider_id, specs).basic_model
         if not target_model:
-            models = await provider.list_models()
-            specs = SystemScanner.scan()
-            ta = SmartModelAssigner.assign_tiers(models, provider_id, specs)
-            target_model = ta.basic_model
-        if not target_model:
-            raise HTTPException(status_code=400, detail=f"No generative model available on '{provider_id}'.")
+            raise HTTPException(status_code=400, detail=f"No generative model available on '{chosen_provider_id}'.")
 
         recent_posts = db.list_classroom_posts(classroom_id)[:5]
         recent_summary = "\n".join(
@@ -1411,7 +1673,11 @@ def create_app(
             role="system",
             content=(
                 "You help classroom instructors and moderators write clear, concise Main Channel "
-                "announcements/notices. Return the notice directly without filler."
+                "announcements/notices. Always provide BOTH a short title and the notice body using "
+                "this exact format with no extra commentary:\n"
+                "TITLE: <concise title, 3-10 words>\n"
+                "CONTENT:\n"
+                "<clear notice body>"
             ),
         )
         usr_msg = Message(
@@ -1431,18 +1697,51 @@ def create_app(
             elif chunk.event_type == "error":
                 raise HTTPException(status_code=502, detail=chunk.content)
 
-        draft_text = "".join(chunks).strip()
+        raw_text = "".join(chunks).strip()
+        draft_title = ""
+        draft_text = raw_text
+
+        title_match = re.search(
+            r"(?im)^\s*(?:\*\*)?title(?:\*\*)?\s*:\s*(.+?)\s*$",
+            raw_text,
+        )
+        content_match = re.search(
+            r"(?is)(?:^|\n)\s*(?:\*\*)?(?:content|notice|body|message)(?:\*\*)?\s*:\s*(.*)$",
+            raw_text,
+        )
+        if title_match:
+            draft_title = title_match.group(1).strip().strip('"').strip("'").strip("*")
+            if content_match:
+                draft_text = content_match.group(1).strip()
+            else:
+                after_title = raw_text[title_match.end():].strip()
+                draft_text = after_title or raw_text
+        else:
+            lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+            if len(lines) >= 2 and len(lines[0]) <= 90:
+                draft_title = lines[0].lstrip("#").strip().strip("*").strip('"')
+                draft_text = "\n".join(lines[1:]).strip()
+            else:
+                short_instr = req.instruction.strip().splitlines()[0][:64].rstrip(".?!")
+                draft_title = short_instr or f"{cr['name']} Notice"
+
         created_post = None
         if req.publish and draft_text:
             created_post = db.create_classroom_post(
                 classroom_id=classroom_id,
                 author_id=user["id"],
-                title="AI Notice",
+                title=draft_title or "AI Notice",
                 content=draft_text,
                 pinned=False,
                 created_by_ai=True,
             )
-        return {"draft": draft_text, "model": target_model, "post": created_post}
+        return {
+            "title": draft_title,
+            "draft": draft_text,
+            "model": target_model,
+            "provider_id": chosen_provider_id,
+            "post": created_post,
+        }
 
     @application.get("/api/classrooms/{classroom_id}/attachments")
     async def list_classroom_attachments(classroom_id: str, user: Dict[str, Any] = Depends(get_current_user)):
@@ -1548,7 +1847,13 @@ def create_app(
     @application.get("/api/classrooms/{classroom_id}/repositories")
     async def list_classroom_linked_repositories(classroom_id: str, user: Dict[str, Any] = Depends(get_current_user)):
         _require_classroom_member(classroom_id, user)
-        return db.list_classroom_repositories(classroom_id)
+        repos = db.list_classroom_repositories(classroom_id)
+        out = []
+        for r in repos:
+            item = dict(r)
+            item["can_open"] = bool(db.get_repository_permission(r["id"], user["id"]))
+            out.append(item)
+        return out
 
     @application.post("/api/classrooms/{classroom_id}/repositories")
     async def link_repository_to_classroom(
@@ -1588,6 +1893,671 @@ def create_app(
         _require_classroom_member(classroom_id, user, require_manager=True)
         db.unlink_repository_from_classroom(classroom_id, repo_id)
         return {"unlinked": True}
+
+    # --- Course Materials & Generate Material Workspace ---
+
+    @application.get("/api/materials/eligible-classrooms")
+    async def list_eligible_material_classrooms(user: Dict[str, Any] = Depends(get_current_user)):
+        return db.list_eligible_material_classrooms(user["id"])
+
+    @application.get("/api/materials/classrooms/{classroom_id}/sources")
+    async def list_classroom_material_sources(classroom_id: str, user: Dict[str, Any] = Depends(get_current_user)):
+        _require_classroom_member(classroom_id, user, require_manager=True)
+        linked_repos = db.list_classroom_repositories(classroom_id)
+        repo_sections: List[Dict[str, Any]] = []
+        for repo in linked_repos:
+            files = [
+                _sanitize_attachment(a)
+                for a in db.list_attachments("repository", repo["id"], include_hidden=True)
+            ]
+            repo_sections.append(
+                {
+                    "id": repo["id"],
+                    "name": repo["name"],
+                    "sensitivity": repo.get("sensitivity"),
+                    "files": files,
+                }
+            )
+        independent_files = [
+            _sanitize_attachment(a)
+            for a in db.list_attachments("classroom", classroom_id, include_hidden=True)
+        ]
+        return {
+            "classroom_id": classroom_id,
+            "repositories": repo_sections,
+            "independent_files": independent_files,
+        }
+
+    @application.post("/api/materials/generate")
+    async def generate_course_material(
+        classroom_id: str = Form(...),
+        material_type: str = Form(...),
+        provider_id: Optional[str] = Form(default=None),
+        model_id: Optional[str] = Form(default=None),
+        instructions: str = Form(default=""),
+        title: str = Form(default=""),
+        max_questions: Optional[int] = Form(default=None),
+        max_marks: Optional[float] = Form(default=None),
+        source_refs_json: str = Form(default="[]"),
+        extra_files: Optional[List[UploadFile]] = File(default=None),
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        cr, _mem = _require_classroom_member(classroom_id, user, require_manager=True)
+        if material_type not in ("assignment", "quiz", "flashcards", "revision_notes"):
+            raise HTTPException(status_code=400, detail="Unsupported material_type.")
+
+        try:
+            raw_refs = json.loads(source_refs_json or "[]")
+            if not isinstance(raw_refs, list):
+                raw_refs = []
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid source_refs_json format.")
+
+        linked_repo_ids = {r["id"] for r in db.list_classroom_repositories(classroom_id)}
+        source_items: List[Tuple[str, str]] = []
+        source_files_meta: List[Dict[str, Any]] = []
+
+        for ref in raw_refs:
+            if not isinstance(ref, dict):
+                continue
+            s_type = ref.get("scope_type")
+            s_id = ref.get("scope_id")
+            att_id = ref.get("attachment_id")
+            if not att_id:
+                continue
+            att = db.get_attachment(att_id)
+            if not att or not Path(att["stored_path"]).exists():
+                continue
+            if s_type == "classroom" and s_id == classroom_id and att["scope_type"] == "classroom" and att["scope_id"] == classroom_id:
+                await scoped_rag_pool.ingest_attachment("classroom", classroom_id, att)
+                source_items.append((att["original_filename"], att["stored_path"]))
+                source_files_meta.append(
+                    {
+                        "scope_type": "classroom",
+                        "scope_id": classroom_id,
+                        "attachment_id": att["id"],
+                        "filename": att["original_filename"],
+                    }
+                )
+            elif s_type == "repository" and s_id in linked_repo_ids and att["scope_type"] == "repository" and att["scope_id"] == s_id:
+                await scoped_rag_pool.ingest_attachment("repository", s_id, att)
+                source_items.append((att["original_filename"], att["stored_path"]))
+                source_files_meta.append(
+                    {
+                        "scope_type": "repository",
+                        "scope_id": s_id,
+                        "attachment_id": att["id"],
+                        "filename": att["original_filename"],
+                    }
+                )
+
+        temp_extra_paths: List[Path] = []
+        if extra_files:
+            temp_dir = db.materials_dir / "_tmp_drafts" / uuid.uuid4().hex[:12]
+            temp_dir.mkdir(parents=True, exist_ok=True)
+            for up in extra_files:
+                if not up or not up.filename:
+                    continue
+                raw_name = Path(up.filename).name
+                ext = Path(raw_name).suffix.lower()
+                if ext not in (DocumentLoader.IMAGE_EXTENSIONS | DocumentLoader.DOC_EXTENSIONS):
+                    continue
+                data_bytes = await up.read()
+                if not data_bytes:
+                    continue
+                tmp_path = temp_dir / raw_name
+                tmp_path.write_bytes(data_bytes)
+                temp_extra_paths.append(tmp_path)
+                source_items.append((f"Teacher Draft: {raw_name}", str(tmp_path)))
+                source_files_meta.append(
+                    {
+                        "scope_type": "draft_upload",
+                        "scope_id": classroom_id,
+                        "attachment_id": None,
+                        "filename": raw_name,
+                    }
+                )
+
+        if not source_items:
+            raise HTTPException(
+                status_code=400,
+                detail="Select at least one classroom/repository file or upload a draft reference file.",
+            )
+
+        try:
+            gen_res = await material_generator.generate(
+                classroom_name=cr["name"],
+                material_type=material_type,
+                source_items=source_items,
+                provider_id=provider_id or None,
+                model_id=model_id or None,
+                instructions=instructions,
+                title=title,
+                max_questions=max_questions,
+                max_marks=max_marks,
+            )
+        except MaterialGenerationError as mge:
+            db.create_material_generation_log(
+                classroom_id=classroom_id,
+                user_id=user["id"],
+                material_type=material_type,
+                title=title or f"Failed {material_type}",
+                provider_id=provider_id,
+                model_id=model_id,
+                prompt_instructions=instructions,
+                source_files=source_files_meta,
+                status="failed",
+                error_message=str(mge),
+            )
+            raise HTTPException(status_code=mge.status_code, detail=str(mge))
+        except Exception as exc:
+            db.create_material_generation_log(
+                classroom_id=classroom_id,
+                user_id=user["id"],
+                material_type=material_type,
+                title=title or f"Failed {material_type}",
+                provider_id=provider_id,
+                model_id=model_id,
+                prompt_instructions=instructions,
+                source_files=source_files_meta,
+                status="failed",
+                error_message=str(exc),
+            )
+            raise HTTPException(status_code=500, detail=f"Generation failed: {exc}")
+        finally:
+            for tp in temp_extra_paths:
+                try:
+                    tp.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            if temp_extra_paths:
+                try:
+                    temp_extra_paths[0].parent.rmdir()
+                except Exception:
+                    pass
+
+        mat_id = str(uuid.uuid4())
+        stored_path_str: Optional[str] = None
+        original_filename: Optional[str] = None
+        content_type: Optional[str] = None
+
+        if material_type in ("assignment", "revision_notes"):
+            mat_dir = db.materials_dir / classroom_id
+            mat_dir.mkdir(parents=True, exist_ok=True)
+            md_path = (mat_dir / f"{mat_id}.md").resolve()
+            md_path.write_text(gen_res["markdown_content"] or "", encoding="utf-8")
+            stored_path_str = str(md_path)
+            safe_slug = re.sub(r"[^A-Za-z0-9._-]", "_", gen_res["title"]).strip("._") or material_type
+            original_filename = f"{safe_slug}.md"
+            content_type = "text/markdown"
+        else:
+            content_type = "application/json"
+
+        mat = db.create_course_material(
+            material_id=mat_id,
+            classroom_id=classroom_id,
+            creator_id=user["id"],
+            title=gen_res["title"],
+            material_type=material_type,
+            source_origin="generated",
+            visibility="hidden",
+            stored_path=stored_path_str,
+            original_filename=original_filename,
+            content_type=content_type,
+            content_json=gen_res["content_json"],
+            max_marks=max_marks if material_type == "assignment" else None,
+            provider_id=gen_res["provider_id"],
+            model_id=gen_res["model_id"],
+            prompt_instructions=instructions,
+            source_files=source_files_meta,
+        )
+        await scoped_rag_pool.ingest_material(classroom_id, mat)
+        mat = db.get_course_material(mat["id"]) or mat
+
+        db.create_material_generation_log(
+            classroom_id=classroom_id,
+            user_id=user["id"],
+            material_id=mat["id"],
+            material_type=material_type,
+            title=mat["title"],
+            provider_id=gen_res["provider_id"],
+            model_id=gen_res["model_id"],
+            prompt_instructions=instructions,
+            source_files=source_files_meta,
+            status="completed",
+        )
+        db.log_audit(
+            actor_id=user["id"],
+            actor_email=user["email"],
+            actor_level=int(user["access_level"]),
+            action="course_material_generated",
+            target_type="course_material",
+            target_id=mat["id"],
+            details={"classroom_id": classroom_id, "material_type": material_type, "title": mat["title"]},
+        )
+
+        out = _sanitize_material_for_user(mat, is_manager=True)
+        out["markdown_content"] = _read_material_markdown(mat)
+        return out
+
+    @application.get("/api/materials/logs")
+    async def list_material_generation_logs(
+        classroom_id: Optional[str] = Query(default=None),
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        return db.list_material_generation_logs(user["id"], classroom_id=classroom_id)
+
+    @application.get("/api/classrooms/{classroom_id}/materials")
+    async def list_classroom_materials_endpoint(classroom_id: str, user: Dict[str, Any] = Depends(get_current_user)):
+        _cr, mem = _require_classroom_member(classroom_id, user)
+        is_manager = mem["member_role"] in ("owner", "moderator")
+        rows = db.list_classroom_materials(classroom_id, include_hidden=is_manager)
+        return [
+            _sanitize_material_for_user(m, is_manager=is_manager, student_id=None if is_manager else user["id"])
+            for m in rows
+        ]
+
+    @application.post("/api/classrooms/{classroom_id}/materials/upload")
+    async def upload_classroom_material(
+        classroom_id: str,
+        material_type: str = Form(...),
+        title: str = Form(default=""),
+        visibility: str = Form(default="visible"),
+        max_marks: Optional[float] = Form(default=None),
+        file: UploadFile = File(...),
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        _require_classroom_member(classroom_id, user, require_manager=True)
+        if material_type not in ("assignment", "revision_notes"):
+            raise HTTPException(
+                status_code=400,
+                detail="Only Assignments and Revision Notes can be uploaded directly.",
+            )
+        if visibility not in ("visible", "hidden"):
+            raise HTTPException(status_code=400, detail="Visibility must be 'visible' or 'hidden'.")
+
+        raw_name = Path(file.filename or "material.bin").name
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", raw_name).strip("._") or "material"
+        ext = Path(raw_name).suffix.lower()
+        allowed_exts = DocumentLoader.IMAGE_EXTENSIONS | DocumentLoader.DOC_EXTENSIONS
+        if ext not in allowed_exts:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported file type '{ext or '(none)'}'.",
+            )
+        data_bytes = await file.read()
+        if not data_bytes:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+        if len(data_bytes) > MAX_UPLOAD_SIZE_BYTES:
+            raise HTTPException(status_code=413, detail="Uploaded file exceeds size limit.")
+
+        mat_id = str(uuid.uuid4())
+        mat_dir = db.materials_dir / classroom_id
+        mat_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = (mat_dir / f"{mat_id}_{safe_name}").resolve()
+        dest_path.write_bytes(data_bytes)
+
+        resolved_title = (title or "").strip() or Path(raw_name).stem
+        mat = db.create_course_material(
+            material_id=mat_id,
+            classroom_id=classroom_id,
+            creator_id=user["id"],
+            title=resolved_title,
+            material_type=material_type,
+            source_origin="uploaded",
+            visibility=visibility,
+            stored_path=str(dest_path),
+            original_filename=raw_name,
+            content_type=file.content_type,
+            max_marks=max_marks if material_type == "assignment" else None,
+        )
+        await scoped_rag_pool.ingest_material(classroom_id, mat)
+        mat = db.get_course_material(mat["id"]) or mat
+        db.log_audit(
+            actor_id=user["id"],
+            actor_email=user["email"],
+            actor_level=int(user["access_level"]),
+            action="course_material_uploaded",
+            target_type="course_material",
+            target_id=mat["id"],
+            details={"classroom_id": classroom_id, "material_type": material_type, "filename": raw_name},
+        )
+        return _sanitize_material_for_user(mat, is_manager=True)
+
+    @application.get("/api/materials/{material_id}")
+    async def get_course_material_detail(material_id: str, user: Dict[str, Any] = Depends(get_current_user)):
+        mat = db.get_course_material(material_id)
+        if not mat:
+            raise HTTPException(status_code=404, detail="Course material not found.")
+        _cr, mem = _require_classroom_member(mat["classroom_id"], user)
+        is_manager = mem["member_role"] in ("owner", "moderator")
+        if not is_manager and mat.get("visibility") != "visible":
+            raise HTTPException(status_code=403, detail="This course material is currently hidden.")
+
+        out = _sanitize_material_for_user(mat, is_manager=is_manager, student_id=None if is_manager else user["id"])
+        out["markdown_content"] = _read_material_markdown(mat)
+        if is_manager:
+            if mat["material_type"] == "assignment":
+                out["submissions"] = db.list_assignment_submissions(material_id)
+                out["submission_count"] = len(out["submissions"])
+            elif mat["material_type"] == "quiz":
+                out["attempts"] = db.list_quiz_attempts(material_id)
+                out["response_count"] = len(out["attempts"])
+        return out
+
+    @application.patch("/api/materials/{material_id}")
+    async def update_course_material_endpoint(
+        material_id: str,
+        req: MaterialUpdateRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        mat = db.get_course_material(material_id)
+        if not mat:
+            raise HTTPException(status_code=404, detail="Course material not found.")
+        _require_classroom_member(mat["classroom_id"], user, require_manager=True)
+
+        next_content_json = _UNSET
+        if req.content_json is not None:
+            try:
+                if mat["material_type"] == "quiz":
+                    next_content_json = normalize_quiz_content(req.content_json)
+                elif mat["material_type"] == "flashcards":
+                    next_content_json = normalize_flashcards_content(req.content_json)
+                else:
+                    next_content_json = req.content_json
+            except ValueError as ve:
+                raise HTTPException(status_code=400, detail=str(ve))
+
+        if req.markdown_content is not None and mat.get("source_origin") == "generated" and mat["material_type"] in ("assignment", "revision_notes"):
+            sp = mat.get("stored_path")
+            if not sp:
+                mat_dir = db.materials_dir / mat["classroom_id"]
+                mat_dir.mkdir(parents=True, exist_ok=True)
+                sp = str((mat_dir / f"{material_id}.md").resolve())
+            Path(sp).write_text(req.markdown_content, encoding="utf-8")
+
+        max_marks_val: Any = _UNSET
+        if req.clear_max_marks:
+            max_marks_val = None
+        elif req.max_marks is not None:
+            max_marks_val = req.max_marks
+
+        try:
+            updated = db.update_course_material(
+                material_id=material_id,
+                title=req.title,
+                visibility=req.visibility,
+                max_marks=max_marks_val,
+                results_released=req.results_released,
+                content_json=next_content_json,
+            )
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+        if not updated:
+            raise HTTPException(status_code=404, detail="Course material not found.")
+
+        if req.markdown_content is not None or req.content_json is not None or req.title is not None:
+            old_doc_id = updated.get("rag_doc_id")
+            if old_doc_id:
+                db.set_course_material_rag_doc_id(material_id, None)
+                scoped_rag_pool.remove_doc_if_unreferenced("classroom", updated["classroom_id"], old_doc_id)
+            await scoped_rag_pool.ingest_material(updated["classroom_id"], updated)
+            updated = db.get_course_material(material_id) or updated
+
+        out = _sanitize_material_for_user(updated, is_manager=True)
+        out["markdown_content"] = _read_material_markdown(updated)
+        return out
+
+    @application.delete("/api/materials/{material_id}")
+    async def delete_course_material_endpoint(material_id: str, user: Dict[str, Any] = Depends(get_current_user)):
+        mat = db.get_course_material(material_id)
+        if not mat:
+            raise HTTPException(status_code=404, detail="Course material not found.")
+        _require_classroom_member(mat["classroom_id"], user, require_manager=True)
+        rag_doc_id = mat.get("rag_doc_id")
+        deleted = db.delete_course_material(material_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Course material not found.")
+        scoped_rag_pool.remove_doc_if_unreferenced("classroom", mat["classroom_id"], rag_doc_id)
+        db.log_audit(
+            actor_id=user["id"],
+            actor_email=user["email"],
+            actor_level=int(user["access_level"]),
+            action="course_material_deleted",
+            target_type="course_material",
+            target_id=material_id,
+            details={"classroom_id": mat["classroom_id"], "title": mat["title"]},
+        )
+        return {"deleted": True}
+
+    @application.get("/api/materials/{material_id}/download")
+    async def download_course_material(material_id: str, user: Dict[str, Any] = Depends(get_current_user)):
+        mat = db.get_course_material(material_id)
+        if not mat:
+            raise HTTPException(status_code=404, detail="Course material not found.")
+        _cr, mem = _require_classroom_member(mat["classroom_id"], user)
+        is_manager = mem["member_role"] in ("owner", "moderator")
+        if not is_manager and mat.get("visibility") != "visible":
+            raise HTTPException(status_code=403, detail="This course material is currently hidden.")
+
+        if mat["material_type"] in ("quiz", "flashcards"):
+            raise HTTPException(status_code=400, detail="Quizzes and flash cards cannot be downloaded.")
+
+        safe_stem = re.sub(r"[^A-Za-z0-9._-]", "_", mat.get("title") or "material").strip("._") or "material"
+        if mat.get("source_origin") == "generated":
+            md_text = _read_material_markdown(mat) or ""
+            pdf_bytes = render_markdown_to_pdf(md_text, title=mat.get("title") or "")
+            return Response(
+                content=pdf_bytes,
+                media_type="application/pdf",
+                headers={"Content-Disposition": f'attachment; filename="{safe_stem}.pdf"'},
+            )
+
+        sp = mat.get("stored_path")
+        if not sp or not Path(sp).exists():
+            raise HTTPException(status_code=404, detail="Material file is no longer available on server.")
+        return FileResponse(
+            sp,
+            media_type=mat.get("content_type") or "application/octet-stream",
+            filename=mat.get("original_filename") or Path(sp).name,
+        )
+
+    @application.post("/api/materials/{material_id}/submissions")
+    async def submit_assignment_file(
+        material_id: str,
+        file: UploadFile = File(...),
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        mat = db.get_course_material(material_id)
+        if not mat or mat["material_type"] != "assignment":
+            raise HTTPException(status_code=404, detail="Assignment not found.")
+        _cr, mem = _require_classroom_member(mat["classroom_id"], user)
+        is_manager = mem["member_role"] in ("owner", "moderator")
+        if not is_manager and mat.get("visibility") != "visible":
+            raise HTTPException(status_code=403, detail="Assignment is not currently visible.")
+
+        raw_name = Path(file.filename or "submission.bin").name
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", raw_name).strip("._") or "submission"
+        data_bytes = await file.read()
+        if not data_bytes:
+            raise HTTPException(status_code=400, detail="Submitted file is empty.")
+        if len(data_bytes) > MAX_UPLOAD_SIZE_BYTES:
+            raise HTTPException(status_code=413, detail="Submission exceeds file size limit.")
+
+        sub_dir = db.submissions_dir / material_id
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = (sub_dir / f"{user['id']}_{uuid.uuid4().hex[:8]}_{safe_name}").resolve()
+        dest_path.write_bytes(data_bytes)
+
+        sub = db.upsert_assignment_submission(
+            material_id=material_id,
+            classroom_id=mat["classroom_id"],
+            student_id=user["id"],
+            original_filename=raw_name,
+            stored_path=str(dest_path),
+            content_type=file.content_type,
+            size_bytes=len(data_bytes),
+        )
+        return sub
+
+    @application.get("/api/materials/{material_id}/submissions")
+    async def list_assignment_submissions_endpoint(material_id: str, user: Dict[str, Any] = Depends(get_current_user)):
+        mat = db.get_course_material(material_id)
+        if not mat or mat["material_type"] != "assignment":
+            raise HTTPException(status_code=404, detail="Assignment not found.")
+        _cr, mem = _require_classroom_member(mat["classroom_id"], user)
+        is_manager = mem["member_role"] in ("owner", "moderator")
+        if is_manager:
+            return db.list_assignment_submissions(material_id)
+        sub = db.get_student_assignment_submission(material_id, user["id"])
+        return [sub] if sub else []
+
+    @application.get("/api/materials/{material_id}/submissions/{submission_id}/download")
+    async def download_assignment_submission(
+        material_id: str,
+        submission_id: str,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        mat = db.get_course_material(material_id)
+        if not mat or mat["material_type"] != "assignment":
+            raise HTTPException(status_code=404, detail="Assignment not found.")
+        _cr, mem = _require_classroom_member(mat["classroom_id"], user)
+        is_manager = mem["member_role"] in ("owner", "moderator")
+        sub = db.get_assignment_submission(submission_id)
+        if not sub or sub["material_id"] != material_id:
+            raise HTTPException(status_code=404, detail="Submission not found.")
+        if not is_manager and sub["student_id"] != user["id"]:
+            raise HTTPException(status_code=403, detail="Access denied.")
+        sp = sub.get("stored_path")
+        if not sp or not Path(sp).exists():
+            raise HTTPException(status_code=404, detail="Submitted file is no longer available.")
+        return FileResponse(
+            sp,
+            media_type=sub.get("content_type") or "application/octet-stream",
+            filename=sub["original_filename"],
+        )
+
+    @application.patch("/api/materials/{material_id}/submissions/{submission_id}/grade")
+    async def grade_assignment_submission_endpoint(
+        material_id: str,
+        submission_id: str,
+        req: AssignmentGradeRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        mat = db.get_course_material(material_id)
+        if not mat or mat["material_type"] != "assignment":
+            raise HTTPException(status_code=404, detail="Assignment not found.")
+        _require_classroom_member(mat["classroom_id"], user, require_manager=True)
+        sub = db.get_assignment_submission(submission_id)
+        if not sub or sub["material_id"] != material_id:
+            raise HTTPException(status_code=404, detail="Submission not found.")
+        max_m_arg = _UNSET if mat.get("max_marks") is not None else req.max_marks_override
+        updated = db.grade_assignment_submission(
+            submission_id=submission_id,
+            score=req.score,
+            graded_by=user["id"],
+            max_marks_override=max_m_arg,
+            feedback=req.feedback,
+        )
+        return updated
+
+    @application.post("/api/materials/{material_id}/quiz/submit")
+    async def submit_quiz_attempt(
+        material_id: str,
+        req: QuizSubmitRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        mat = db.get_course_material(material_id)
+        if not mat or mat["material_type"] != "quiz":
+            raise HTTPException(status_code=404, detail="Quiz not found.")
+        _cr, mem = _require_classroom_member(mat["classroom_id"], user)
+        is_manager = mem["member_role"] in ("owner", "moderator")
+        if not is_manager and mat.get("visibility") != "visible":
+            raise HTTPException(status_code=403, detail="Quiz is not currently visible.")
+
+        existing = db.get_student_quiz_attempt(material_id, user["id"])
+        if existing:
+            raise HTTPException(status_code=409, detail="You have already submitted an attempt for this quiz.")
+
+        content = mat.get("content") or {}
+        questions = content.get("questions") or []
+        auto_score = 0.0
+        max_score = float(len(questions))
+        clean_answers: Dict[str, int] = {}
+        for idx, q in enumerate(questions):
+            qid = str(q.get("id") or f"q{idx + 1}")
+            if qid in req.answers:
+                try:
+                    sel = int(req.answers[qid])
+                except Exception:
+                    continue
+                clean_answers[qid] = sel
+                if sel == int(q.get("correct_index", -1)):
+                    auto_score += 1.0
+
+        attempt = db.create_quiz_attempt(
+            material_id=material_id,
+            classroom_id=mat["classroom_id"],
+            student_id=user["id"],
+            answers=clean_answers,
+            auto_score=auto_score,
+            max_score=max_score,
+        )
+        released = bool(mat.get("results_released"))
+        resp: Dict[str, Any] = {
+            "submitted": True,
+            "attempt_id": attempt["id"],
+            "submitted_at": attempt["submitted_at"],
+            "results_released": released,
+        }
+        if released or is_manager:
+            resp["score"] = attempt["effective_score"]
+            resp["max_score"] = attempt["max_score"]
+        return resp
+
+    @application.get("/api/materials/{material_id}/quiz/attempts")
+    async def list_quiz_attempts_endpoint(material_id: str, user: Dict[str, Any] = Depends(get_current_user)):
+        mat = db.get_course_material(material_id)
+        if not mat or mat["material_type"] != "quiz":
+            raise HTTPException(status_code=404, detail="Quiz not found.")
+        _require_classroom_member(mat["classroom_id"], user, require_manager=True)
+        return db.list_quiz_attempts(material_id)
+
+    @application.patch("/api/materials/{material_id}/quiz/attempts/{attempt_id}/grade")
+    async def grade_quiz_attempt_endpoint(
+        material_id: str,
+        attempt_id: str,
+        req: QuizAttemptGradeRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        mat = db.get_course_material(material_id)
+        if not mat or mat["material_type"] != "quiz":
+            raise HTTPException(status_code=404, detail="Quiz not found.")
+        _require_classroom_member(mat["classroom_id"], user, require_manager=True)
+        att = db.get_quiz_attempt(attempt_id)
+        if not att or att["material_id"] != material_id:
+            raise HTTPException(status_code=404, detail="Quiz attempt not found.")
+        ov_val: Any = _UNSET if req.override_score is None else float(req.override_score)
+        updated = db.grade_quiz_attempt(
+            attempt_id=attempt_id,
+            graded_by=user["id"],
+            override_score=ov_val,
+            question_overrides=req.question_overrides,
+        )
+        return updated
+
+    @application.patch("/api/materials/{material_id}/quiz/release")
+    async def release_quiz_results(
+        material_id: str,
+        req: QuizReleaseRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ):
+        mat = db.get_course_material(material_id)
+        if not mat or mat["material_type"] != "quiz":
+            raise HTTPException(status_code=404, detail="Quiz not found.")
+        _require_classroom_member(mat["classroom_id"], user, require_manager=True)
+        updated = db.update_course_material(material_id, results_released=req.results_released)
+        return _sanitize_material_for_user(updated, is_manager=True)  # type: ignore[arg-type]
 
     # --- Repositories (Shared Resource Collections) ---
 
@@ -2051,6 +3021,77 @@ def create_app(
         rows = db.list_attachments(scope_type="chat", scope_id=chat_id)
         return [_sanitize_attachment(r) for r in rows]
 
+    @application.get("/api/chats/{chat_id}/available-files")
+    async def list_chat_available_files(chat_id: str, user: Dict[str, Any] = Depends(get_current_user)):
+        chat = _require_owned_chat(chat_id, user)
+        chat_files = [_sanitize_attachment(r) for r in db.list_attachments(scope_type="chat", scope_id=chat_id)]
+        classroom_id = chat.get("classroom_id")
+        if not classroom_id:
+            return {
+                "is_classroom": False,
+                "materials": [],
+                "repositories": [],
+                "independent_files": [],
+                "chat_files": chat_files,
+            }
+
+        mem = db.get_classroom_membership(classroom_id, user["id"])
+        is_cr_manager = bool(mem and mem["member_role"] in ("owner", "moderator"))
+        raw_mats = db.list_classroom_materials(classroom_id, include_hidden=is_cr_manager) if mem else []
+        materials = [
+            {
+                "id": m["id"],
+                "title": m["title"],
+                "material_type": m["material_type"],
+                "source_origin": m.get("source_origin", "generated"),
+                "visibility": m.get("visibility", "hidden"),
+                "rag_indexed": bool(m.get("rag_indexed")),
+                "created_at": m["created_at"],
+            }
+            for m in raw_mats
+        ]
+
+        linked_repos: Dict[str, Dict[str, Any]] = {}
+        for r in db.list_classroom_repositories(classroom_id):
+            linked_repos[r["id"]] = r
+        for r in db.list_chat_repositories(chat_id):
+            linked_repos[r["id"]] = r
+
+        repo_sections: List[Dict[str, Any]] = []
+        for rid, r in linked_repos.items():
+            perm = db.get_repository_permission(rid, user["id"])
+            if not perm and not mem:
+                continue
+            inc_hidden = perm in ("owner", "edit")
+            r_files = [
+                _sanitize_attachment(a)
+                for a in db.list_attachments("repository", rid, include_hidden=inc_hidden)
+            ]
+            repo_sections.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "files": r_files,
+                }
+            )
+
+        independent_files = (
+            [
+                _sanitize_attachment(a)
+                for a in db.list_attachments("classroom", classroom_id, include_hidden=is_cr_manager)
+            ]
+            if mem
+            else []
+        )
+        return {
+            "is_classroom": True,
+            "classroom_id": classroom_id,
+            "materials": materials,
+            "repositories": repo_sections,
+            "independent_files": independent_files,
+            "chat_files": chat_files,
+        }
+
     @application.post("/api/chats/{chat_id}/attachments")
     async def upload_chat_attachment(
         chat_id: str,
@@ -2150,7 +3191,13 @@ def create_app(
         branch_parent_id: Any = _UNSET
         is_branch_turn = False
         effective_prompt = req.prompt
-        resolved_attachment_id = req.attachment_id
+        resolved_attachment_ids: List[str] = []
+        if req.attachment_ids:
+            for aid in req.attachment_ids:
+                if aid and aid not in resolved_attachment_ids:
+                    resolved_attachment_ids.append(aid)
+        if req.attachment_id and req.attachment_id not in resolved_attachment_ids:
+            resolved_attachment_ids.append(req.attachment_id)
 
         if req.regenerate_from_user_message_id:
             target = db.get_message(req.regenerate_from_user_message_id)
@@ -2165,10 +3212,15 @@ def create_app(
             except ValueError as ve:
                 raise HTTPException(status_code=404, detail=str(ve))
             orch = chat_pool.prepare_branch_context(chat, ancestors)
-            if not resolved_attachment_id and isinstance(target.get("metadata"), dict):
+            if not resolved_attachment_ids and isinstance(target.get("metadata"), dict):
+                prev_aids = target["metadata"].get("attachment_ids")
+                if isinstance(prev_aids, list):
+                    for aid in prev_aids:
+                        if aid and aid not in resolved_attachment_ids and db.get_attachment(aid):
+                            resolved_attachment_ids.append(aid)
                 prev_aid = target["metadata"].get("attachment_id")
-                if prev_aid and db.get_attachment(prev_aid):
-                    resolved_attachment_id = prev_aid
+                if prev_aid and prev_aid not in resolved_attachment_ids and db.get_attachment(prev_aid):
+                    resolved_attachment_ids.append(prev_aid)
         elif req.parent_message_id is not None:
             is_branch_turn = True
             branch_parent_id = None if req.parent_message_id == "__ROOT__" else req.parent_message_id
@@ -2184,22 +3236,24 @@ def create_app(
             orch = chat_pool.get(chat)
             chat_pool.sync_active_branch(chat_id)
 
-        effective_file_path: Optional[str] = None
-        attached_label: Optional[str] = None
-        if resolved_attachment_id:
-            att = _resolve_attachment_for_scope(
-                resolved_attachment_id, scope_type="chat", scope_id=chat_id, user=user
-            )
-            effective_file_path = att["stored_path"]
-            attached_label = att["original_filename"]
+        effective_file_paths: List[str] = []
+        attached_labels: List[str] = []
+        if resolved_attachment_ids:
+            for aid in resolved_attachment_ids:
+                att = _resolve_attachment_for_scope(
+                    aid, scope_type="chat", scope_id=chat_id, user=user
+                )
+                if att["stored_path"] not in effective_file_paths:
+                    effective_file_paths.append(att["stored_path"])
+                attached_labels.append(att["original_filename"])
         elif req.attached_file_path:
             if int(user["access_level"]) != ACCESS_LEVEL_ADMIN:
                 raise HTTPException(
                     status_code=403,
                     detail="Direct server file paths are restricted to admins. Please upload the file instead.",
                 )
-            effective_file_path = req.attached_file_path
-            attached_label = Path(req.attached_file_path).name
+            effective_file_paths.append(req.attached_file_path)
+            attached_labels.append(Path(req.attached_file_path).name)
 
         # Persist provider/override changes if provided on this turn (chat mode stays immutable)
         ws_updates: Dict[str, Any] = {}
@@ -2225,6 +3279,99 @@ def create_app(
             user=user,
             query=effective_prompt,
         )
+
+        if req.selected_context_refs:
+            classroom_id = chat.get("classroom_id")
+            cr_mem = db.get_classroom_membership(classroom_id, user["id"]) if classroom_id else None
+            is_cr_manager = bool(cr_mem and cr_mem["member_role"] in ("owner", "moderator"))
+            allowed_repo_ids = {r["id"] for r in db.list_chat_repositories(chat_id)}
+            if classroom_id and cr_mem:
+                allowed_repo_ids.update(r["id"] for r in db.list_classroom_repositories(classroom_id))
+
+            for ref in req.selected_context_refs:
+                if not isinstance(ref, dict):
+                    continue
+                stype = ref.get("source_type")
+                item_id = ref.get("id")
+                scope_id = ref.get("scope_id")
+                if not item_id:
+                    continue
+                if stype == "material" and classroom_id and cr_mem:
+                    mat = db.get_course_material(item_id)
+                    if not mat or mat["classroom_id"] != classroom_id:
+                        continue
+                    if not is_cr_manager and mat.get("visibility") != "visible":
+                        continue
+                    safe_text = material_to_safe_rag_text(mat)
+                    if safe_text.strip():
+                        extra_rag_contexts.append(
+                            AnnotatedContextObject(
+                                type="document_context",
+                                source=f"Course Material: {mat['title']}",
+                                method="ATTACHED_REF",
+                                confidence=1.0,
+                                content=safe_text[:12000],
+                                metadata={
+                                    "material_id": mat["id"],
+                                    "file_name": mat["title"],
+                                    "material_type": mat["material_type"],
+                                },
+                            )
+                        )
+                        attached_labels.append(mat["title"])
+                elif stype == "classroom" and classroom_id and cr_mem:
+                    att = db.get_attachment(item_id)
+                    if not att or att["scope_type"] != "classroom" or att["scope_id"] != classroom_id:
+                        continue
+                    if not is_cr_manager and att.get("visibility") != "visible":
+                        continue
+                    p = Path(att["stored_path"])
+                    if not p.exists():
+                        continue
+                    if DocumentLoader.is_image(p):
+                        if str(p) not in effective_file_paths:
+                            effective_file_paths.append(str(p))
+                    else:
+                        ctx = await DocumentLoader.load_document_async(p)
+                        if (ctx.content or "").strip():
+                            extra_rag_contexts.append(
+                                AnnotatedContextObject(
+                                    type="document_context",
+                                    source=att["original_filename"],
+                                    method="ATTACHED_REF",
+                                    confidence=1.0,
+                                    content=ctx.content[:12000],
+                                    metadata={"attachment_id": att["id"], "file_name": att["original_filename"]},
+                                )
+                            )
+                    attached_labels.append(att["original_filename"])
+                elif stype == "repository" and scope_id and (scope_id in allowed_repo_ids or db.get_repository_permission(scope_id, user["id"])):
+                    att = db.get_attachment(item_id)
+                    if not att or att["scope_type"] != "repository" or att["scope_id"] != scope_id:
+                        continue
+                    perm = db.get_repository_permission(scope_id, user["id"])
+                    if perm not in ("owner", "edit") and att.get("visibility") != "visible":
+                        continue
+                    p = Path(att["stored_path"])
+                    if not p.exists():
+                        continue
+                    if DocumentLoader.is_image(p):
+                        if str(p) not in effective_file_paths:
+                            effective_file_paths.append(str(p))
+                    else:
+                        ctx = await DocumentLoader.load_document_async(p)
+                        if (ctx.content or "").strip():
+                            extra_rag_contexts.append(
+                                AnnotatedContextObject(
+                                    type="document_context",
+                                    source=att["original_filename"],
+                                    method="ATTACHED_REF",
+                                    confidence=1.0,
+                                    content=ctx.content[:12000],
+                                    metadata={"attachment_id": att["id"], "file_name": att["original_filename"]},
+                                )
+                            )
+                    attached_labels.append(att["original_filename"])
 
         prev_turn_count = orch.session_state.turn_count
 
@@ -2280,7 +3427,7 @@ def create_app(
 
             async for chunk in orch.process_turn_stream(
                 user_input=effective_prompt,
-                attached_file_path=effective_file_path,
+                attached_file_paths=effective_file_paths or None,
                 confirm_low_density_ocr=req.confirm_low_density_ocr,
                 extra_rag_contexts=extra_rag_contexts,
                 available_tools=openai_tools or None,
@@ -2321,10 +3468,12 @@ def create_app(
                     db.select_branch(chat_id, user["id"], assistant_msg["id"])
                 else:
                     user_msg_meta: Dict[str, Any] = {}
-                    if resolved_attachment_id:
-                        user_msg_meta["attachment_id"] = resolved_attachment_id
-                    if attached_label:
-                        user_msg_meta["attached_filename"] = attached_label
+                    if resolved_attachment_ids:
+                        user_msg_meta["attachment_ids"] = resolved_attachment_ids
+                        user_msg_meta["attachment_id"] = resolved_attachment_ids[0]
+                    if attached_labels:
+                        user_msg_meta["attached_filenames"] = attached_labels
+                        user_msg_meta["attached_filename"] = ", ".join(attached_labels)
                     user_msg = db.add_message(
                         chat_id=chat_id,
                         turn_index=turn_idx,
@@ -2415,6 +3564,56 @@ def create_app(
     ):
         chat = _require_owned_chat(chat_id, user)
         orch = chat_pool.get(chat)
+
+        if req.source_type and req.item_id:
+            classroom_id = chat.get("classroom_id")
+            if req.source_type == "material":
+                mat = db.get_course_material(req.item_id)
+                if not mat or not classroom_id or mat["classroom_id"] != classroom_id:
+                    raise HTTPException(status_code=404, detail="Course material not found.")
+                _cr, mem = _require_classroom_member(classroom_id, user)
+                is_cr_manager = mem["member_role"] in ("owner", "moderator")
+                if not is_cr_manager and mat.get("visibility") != "visible":
+                    raise HTTPException(status_code=403, detail="Course material is hidden.")
+                report = await scoped_rag_pool.ingest_material(classroom_id, mat)
+                if not report:
+                    return {"indexed": False, "message": "Material could not be indexed."}
+                return {
+                    "indexed": True,
+                    "message": "Indexed course material into classroom RAG.",
+                    "doc_id": report.doc_id,
+                    "file_name": mat["title"],
+                }
+            if req.source_type == "classroom":
+                if not classroom_id:
+                    raise HTTPException(status_code=400, detail="Chat is not associated with a classroom.")
+                _cr, mem = _require_classroom_member(classroom_id, user)
+                is_cr_manager = mem["member_role"] in ("owner", "moderator")
+                att = db.get_attachment(req.item_id)
+                if not att or att["scope_type"] != "classroom" or att["scope_id"] != classroom_id:
+                    raise HTTPException(status_code=404, detail="Classroom resource not found.")
+                if not is_cr_manager and att.get("visibility") != "visible":
+                    raise HTTPException(status_code=403, detail="Classroom resource is hidden.")
+                report = await scoped_rag_pool.ingest_attachment("classroom", classroom_id, att)
+                if not report:
+                    return {"indexed": False, "message": "Classroom resource could not be indexed."}
+                return {"indexed": True, "message": "Indexed classroom resource.", "doc_id": report.doc_id, "file_name": att["original_filename"]}
+            if req.source_type == "repository":
+                repo_id = req.source_id or ""
+                att = db.get_attachment(req.item_id)
+                if not att or att["scope_type"] != "repository" or att["scope_id"] != repo_id:
+                    raise HTTPException(status_code=404, detail="Repository resource not found.")
+                perm = db.get_repository_permission(repo_id, user["id"])
+                cr_linked = bool(classroom_id and any(r["id"] == repo_id for r in db.list_classroom_repositories(classroom_id)))
+                if not perm and not cr_linked:
+                    raise HTTPException(status_code=403, detail="Access denied to repository.")
+                if perm not in ("owner", "edit") and att.get("visibility") != "visible":
+                    raise HTTPException(status_code=403, detail="Repository resource is hidden.")
+                report = await scoped_rag_pool.ingest_attachment("repository", repo_id, att)
+                if not report:
+                    return {"indexed": False, "message": "Repository resource could not be indexed."}
+                return {"indexed": True, "message": "Indexed repository resource.", "doc_id": report.doc_id, "file_name": att["original_filename"]}
+            raise HTTPException(status_code=400, detail="Unsupported source_type.")
 
         target_path: Optional[str] = None
         if req.attachment_id:
@@ -2861,6 +4060,14 @@ def create_app(
             role_label=role_label,
             org_name=org["org_name"],
         )
+        log_path = record_invite_log(
+            inv,
+            invite_url=invite_url,
+            role_label=role_label,
+            org_name=org["org_name"],
+            source="web",
+            log_path=(db.db_path.parent / "invites_log.json") if str(db.db_path) != ":memory:" else None,
+        )
         db.log_audit(
             actor_id=admin["id"],
             actor_email=admin["email"],
@@ -2872,9 +4079,16 @@ def create_app(
                 "email": inv["email"],
                 "target_access_level": int(req.target_access_level),
                 "email_sent": bool(notif.get("email_sent")),
+                "log_path": str(log_path),
             },
         )
-        return {"invite": inv, "invite_url": invite_url, "notification": notif}
+        return {
+            "invite": inv,
+            "invite_url": invite_url,
+            "invite_token": inv["token"],
+            "log_path": str(log_path),
+            "notification": notif,
+        }
 
     @application.delete("/api/admin/invites/{invite_id}")
     async def admin_revoke_invite(

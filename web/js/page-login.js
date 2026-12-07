@@ -1,5 +1,5 @@
-import { apiFetch, getToken, saveSuspendedDetail, setToken } from "./api.js";
-import { initTheme, mountFloatingThemeToggle } from "./theme.js";
+import { apiFetch, clearSuspendedDetail, getToken, saveSuspendedDetail, setToken } from "./api.js?v=0.4.3";
+import { initTheme, mountFloatingThemeToggle } from "./theme.js?v=0.4.3";
 
 initTheme();
 mountFloatingThemeToggle();
@@ -52,8 +52,9 @@ loginForm.addEventListener("submit", async (e) => {
       skipAuth: true,
       body: JSON.stringify({ email, password }),
     });
+    clearSuspendedDetail();
     setToken(res.access_token);
-    window.location.href = res.user && res.user.status === "pending" ? "/me" : "/classroom";
+    window.location.href = "/me";
   } catch (err) {
     const detailObj = err.payload && typeof err.payload.detail === "object" ? err.payload.detail : null;
     if (err.status === 403 && detailObj && detailObj.code === "ACCOUNT_SUSPENDED") {
@@ -78,8 +79,9 @@ registerForm.addEventListener("submit", async (e) => {
       skipAuth: true,
       body: JSON.stringify({ email, display_name, password, invite_token }),
     });
+    clearSuspendedDetail();
     setToken(res.access_token);
-    window.location.href = res.user && res.user.status === "pending" ? "/me" : "/classroom";
+    window.location.href = "/me";
   } catch (err) {
     showError(err.message);
   }
@@ -121,8 +123,8 @@ async function bootstrap() {
 
   if (getToken()) {
     try {
-      const me = await apiFetch("/api/auth/me");
-      window.location.href = me.user && me.user.status === "pending" ? "/me" : "/classroom";
+      await apiFetch("/api/auth/me");
+      window.location.href = "/me";
     } catch {
       // handled by api.js
     }

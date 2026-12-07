@@ -1,11 +1,19 @@
-import { apiFetch } from "./api.js";
-import { esc, showConfirmModal, showFormModal } from "./shell.js";
+import { apiFetch } from "./api.js?v=0.4.3";
+import { esc, showConfirmModal, showFormModal } from "./shell.js?v=0.4.3";
 
 export function initAdminModule() {
   const feedbackEl = document.getElementById("admin-feedback");
   const contentEl = document.getElementById("admin-content");
   const subBtns = document.querySelectorAll("[data-admin-subtab]");
+  const validSubtabs = new Set(["users", "invites", "cleanup", "models", "mcp", "audit"]);
   let activeSubtab = "users";
+
+  function syncSubtabFromUrl() {
+    const parts = window.location.pathname.split("/").filter(Boolean);
+    const candidate = parts[0] === "admin" && parts[1] && validSubtabs.has(parts[1]) ? parts[1] : "users";
+    activeSubtab = candidate;
+    subBtns.forEach((x) => x.classList.toggle("active", x.dataset.adminSubtab === activeSubtab));
+  }
 
   function notify(msg, type = "info") {
     if (!msg) {
@@ -20,11 +28,23 @@ export function initAdminModule() {
   subBtns.forEach((b) => {
     b.addEventListener("click", () => {
       activeSubtab = b.dataset.adminSubtab;
+      const targetUrl = activeSubtab === "users" ? "/admin" : `/admin/${encodeURIComponent(activeSubtab)}`;
+      if (window.location.pathname !== targetUrl) {
+        window.history.pushState({}, "", targetUrl);
+      }
       subBtns.forEach((x) => x.classList.toggle("active", x.dataset.adminSubtab === activeSubtab));
       notify("");
       renderCurrent();
     });
   });
+
+  window.addEventListener("popstate", () => {
+    syncSubtabFromUrl();
+    notify("");
+    renderCurrent();
+  });
+
+  syncSubtabFromUrl();
 
   async function renderCurrent() {
     try {
@@ -75,7 +95,7 @@ export function initAdminModule() {
               return `
                 <tr>
                   <td>${esc(u.email)}</td>
-                  <td>${esc(u.display_name)}</td>
+                  <td>${u.status === "pending" ? `<span class="name-with-status"><span class="status-dot status-dot-pending" title="Account pending administrator approval"></span><span>${esc(u.display_name)}</span></span>` : esc(u.display_name)}</td>
                   <td>
                     ${isSelfOrAdmin || isDeleted
                       ? `${esc(u.role_label)} (L${u.access_level})`
@@ -247,8 +267,22 @@ export function initAdminModule() {
       await renderInvites();
       const box = document.getElementById("latest-invite-box");
       if (box) {
-        box.innerHTML = `Invite created for <strong>${esc(res.invite.email)}</strong>.<br/>Share URL: <code>${esc(res.invite_url)}</code>`;
+        const token = res.invite_token || res.invite?.token || "";
+        const url = res.invite_url || "";
+        box.innerHTML = `
+          <div>Invite created for <strong>${esc(res.invite.email)}</strong>.</div>
+          <div class="small" style="margin-top:8px;">
+            <div><strong>Invite URL:</strong> <code>${esc(url)}</code> <button type="button" class="btn btn-secondary btn-sm" id="copy-inv-url-btn">Copy URL</button></div>
+            <div style="margin-top:6px;"><strong>Invite Token:</strong> <code>${esc(token)}</code> <button type="button" class="btn btn-secondary btn-sm" id="copy-inv-tok-btn">Copy Token</button></div>
+          </div>
+        `;
         box.classList.remove("hidden");
+        document.getElementById("copy-inv-url-btn")?.addEventListener("click", () => {
+          navigator.clipboard?.writeText(url).catch(() => {});
+        });
+        document.getElementById("copy-inv-tok-btn")?.addEventListener("click", () => {
+          navigator.clipboard?.writeText(token).catch(() => {});
+        });
       }
     });
 

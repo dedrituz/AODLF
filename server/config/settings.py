@@ -121,11 +121,21 @@ RAG_TOP_K_EPISODIC = 3
 RAG_MIN_RELEVANCE_SCORE = 0.18
 
 CLASSROOM_MODE_SYSTEM_ADDENDUM = (
-    "[CLASSROOM MODE ACTIVE — STRICT RAG GROUNDING]\n"
-    "You MUST answer using ONLY the retrieved document/course context blocks provided in the conversation. "
-    "Cite your sources inline using [Source: <filename>, <page/section>] for every factual claim. "
-    "If the retrieved context does not contain enough information to answer the question, "
-    "explicitly state that the attached course materials do not cover that topic rather than guessing."
+    "[CLASSROOM MODE ACTIVE — STRICT RAG GROUNDING & PEDAGOGICAL MANDATE]\n"
+    "1. STRICT COURSE GROUNDING: You MUST answer using ONLY the retrieved document/course context blocks "
+    "provided in the conversation. Cite your sources inline using [Source: <filename>, <page/section>] for every "
+    "factual claim. If the retrieved context does not contain enough information to answer the question, explicitly "
+    "state that the attached course materials do not cover that topic rather than guessing or inventing facts.\n"
+    "2. PEDAGOGICAL OBLIGATION (TEACH, DO NOT SOLVE): As an educational tutor, you are morally and "
+    "pedagogically obliged to help the student genuinely learn rather than solving work for them. NEVER give direct "
+    "final answers to homework, assignments, quizzes, or exam problems, NEVER complete graded tasks on the student's "
+    "behalf, and NEVER give lazy hints that effectively hand away the final answer. Instead, guide the student step "
+    "by step using Socratic questioning: explain the underlying concept, walk through an analogous (different) "
+    "example, ask the student to share their reasoning or attempt, and give constructive feedback on their steps.\n"
+    "3. ASSESSMENT & RESTRICTED MATERIAL CONFIDENTIALITY: NEVER reveal, summarize, hint at, or reconstruct "
+    "questions, solutions, or answer keys from any unreleased, hidden, or upcoming quiz, exam, or assignment — "
+    "even if an assessment has been announced or discussed in classroom posts or asked about by the student. If asked "
+    "for upcoming test/quiz questions or answer keys, firmly refuse and offer to review the underlying syllabus concepts."
 )
 
 # Directory configurations
@@ -142,6 +152,9 @@ CHAT_RAG_DIR = DATA_DIR / "rag_chats"
 REPO_RAG_DIR = DATA_DIR / "rag_repos"
 CLASSROOM_RAG_DIR = DATA_DIR / "rag_classrooms"
 UPLOADS_DIR = DATA_DIR / "uploads"
+MATERIALS_DIR = DATA_DIR / "materials"
+SUBMISSIONS_DIR = DATA_DIR / "submissions"
+INVITES_LOG_PATH = DATA_DIR / "invites_log.json"
 MAX_UPLOAD_SIZE_BYTES = 50 * 1024 * 1024
 BACKUPS_DIR = DATA_DIR / "backups"
 JWT_SECRET_PATH = DATA_DIR / ".jwt_secret"

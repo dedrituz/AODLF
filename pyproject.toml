@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aodlf"
-version = "0.4.2"
+version = "0.4.3"
 description = "Automated Open-Domain Learning Framework (AODLF) Server & Global CLI"
 requires-python = ">=3.10"
 

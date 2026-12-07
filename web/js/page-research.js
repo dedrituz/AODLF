@@ -1,6 +1,6 @@
-import { bootstrapAuthenticatedPage } from "./shell.js";
-import { initWorkspaceModule } from "./workspace.js";
-import { initChatModule } from "./chat.js";
+import { bootstrapAuthenticatedPage } from "./shell.js?v=0.4.3";
+import { initWorkspaceModule } from "./workspace.js?v=0.4.3";
+import { initChatModule } from "./chat.js?v=0.4.3";
 
 function pushUrl(url) {
   if (window.location.pathname !== url) {
@@ -15,26 +15,39 @@ async function main() {
   let workspaceModule = null;
   let chatModule = null;
 
-  async function openChatInPane(chatId) {
+  async function openChatInPane(chatId, { push = true } = {}) {
     if (!chatId) {
-      pushUrl("/research");
+      if (push) pushUrl("/research");
       workspaceModule.setActiveSelection({ chatId: null, classroomId: null });
       await chatModule.openChat(null, { showEmptyState: true });
       return;
     }
-    pushUrl(`/research/${encodeURIComponent(chatId)}`);
+    if (push) pushUrl(`/research/${encodeURIComponent(chatId)}`);
     workspaceModule.setActiveSelection({ chatId, classroomId: null });
     await chatModule.openChat(chatId, { showEmptyState: true });
   }
 
+  async function syncFromLocation() {
+    const parts = window.location.pathname.split("/").filter(Boolean);
+    if (parts[0] === "research" && parts[1]) {
+      try {
+        await openChatInPane(decodeURIComponent(parts[1]), { push: false });
+        return;
+      } catch {
+        // fallback
+      }
+    }
+    await openChatInPane(null, { push: false });
+  }
+
   chatModule = initChatModule({
     onChatListMutated: () => workspaceModule.refresh(),
-    onBackFromChat: () => openChatInPane(null),
-    onOpenChat: (chatId) => openChatInPane(chatId),
+    onBackFromChat: () => openChatInPane(null, { push: true }),
+    onOpenChat: (chatId) => openChatInPane(chatId, { push: true }),
   });
 
   workspaceModule = initWorkspaceModule({
-    onSelectChat: (chatId) => openChatInPane(chatId),
+    onSelectChat: (chatId) => openChatInPane(chatId, { push: true }),
     onWorkspacesUpdated: (wsList) => chatModule.updateWorkspaceOptions(wsList),
     onChatRenamed: (chat) => chatModule.syncChatTitle(chat),
   });
@@ -48,17 +61,11 @@ async function main() {
     emptyNewBtn.addEventListener("click", () => workspaceModule.createChat());
   }
 
-  const parts = window.location.pathname.split("/").filter(Boolean);
-  if (parts[0] === "research" && parts[1]) {
-    try {
-      await openChatInPane(parts[1]);
-      return;
-    } catch {
-      // fallback
-    }
-  }
+  window.addEventListener("popstate", () => {
+    syncFromLocation();
+  });
 
-  await openChatInPane(null);
+  await syncFromLocation();
 }
 
 main();

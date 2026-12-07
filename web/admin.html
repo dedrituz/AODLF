@@ -4,13 +4,17 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Admin Settings — AODLF</title>
+  <link rel="icon" href="/favicon.ico" sizes="any" />
+  <link rel="icon" type="image/png" href="/static/assets/icons/light-logo-512.png" media="(prefers-color-scheme: light)" />
+  <link rel="icon" type="image/png" href="/static/assets/icons/dark-logo-512.png" media="(prefers-color-scheme: dark)" />
+  <link rel="apple-touch-icon" href="/static/assets/apple-touch-icon.png" />
   <script>(function(){try{var t=localStorage.getItem("aodlf_theme");if(t!=="light"&&t!=="dark"){t=window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";}document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
-  <link rel="stylesheet" href="/static/css/app.css?v=0.4.2" />
+  <link rel="stylesheet" href="/static/css/app.css?v=0.4.3" />
 </head>
 <body>
   <section class="app-shell">
     <header id="app-topbar" class="topbar"></header>
-    <div id="monitoring-banner" class="monitoring-bar"></div>
+    <div id="monitoring-banner" class="monitoring-bar hidden"></div>
 
     <main class="admin-layout">
       <div class="admin-subnav">
@@ -25,6 +29,6 @@
       <div id="admin-content" class="admin-content"></div>
     </main>
   </section>
-  <script type="module" src="/static/js/page-admin.js?v=0.4.2"></script>
+  <script type="module" src="/static/js/page-admin.js?v=0.4.3"></script>
 </body>
 </html>

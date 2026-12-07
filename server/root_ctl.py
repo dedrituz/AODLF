@@ -22,7 +22,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-from server.auth.notifier import Notifier
+from server.auth.notifier import Notifier, record_invite_log
 from server.auth.security import hash_password
 from server.config.env_manager import EnvManager
 from server.config.settings import (
@@ -205,19 +205,33 @@ def cmd_invite(db: Database, args: argparse.Namespace) -> int:
         role_label=role_label,
         org_name=org["org_name"],
     )
+    log_path = record_invite_log(
+        inv,
+        invite_url=invite_url,
+        role_label=role_label,
+        org_name=org["org_name"],
+        source="root_cli",
+        log_path=(db.db_path.parent / "invites_log.json") if str(db.db_path) != ":memory:" else None,
+    )
     _audit(
         db,
         action="root_ctl_send_invite",
         target_type="invite",
         target_id=inv["id"],
-        details={"email": inv["email"], "target_access_level": level, "email_sent": bool(notif.get("email_sent"))},
+        details={
+            "email": inv["email"],
+            "target_access_level": level,
+            "email_sent": bool(notif.get("email_sent")),
+            "log_path": str(log_path),
+        },
     )
     console.print(Panel.fit(
         f"Email: [cyan]{inv['email']}[/cyan]\n"
         f"Role: [bold]{role_label}[/bold] (Level {level})\n"
-        f"Token: [yellow]{inv['token']}[/yellow]\n"
         f"Invite URL: [green]{invite_url}[/green]\n"
+        f"Invite Token: [yellow]{inv['token']}[/yellow]\n"
         f"Expires: {inv['expires_at']}\n"
+        f"Saved Locally: [dim]{log_path}[/dim]\n"
         f"SMTP Email Sent: {'Yes' if notif.get('email_sent') else 'No (recorded locally)'}",
         title="Invite Created",
         border_style="cyan",

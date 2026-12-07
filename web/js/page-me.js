@@ -1,5 +1,5 @@
-import { apiFetch, setToken } from "./api.js";
-import { bootstrapAuthenticatedPage, esc, formatDisplayDate } from "./shell.js";
+import { apiFetch, setToken } from "./api.js?v=0.4.3";
+import { bootstrapAuthenticatedPage, esc, formatDisplayDate, renderTopbar } from "./shell.js?v=0.4.3";
 
 function showFeedback(message, tone = "info") {
   const bannerEl = document.getElementById("me-status-banner");
@@ -21,7 +21,12 @@ function renderProfile(me) {
   const org = me.org;
   const isPending = user.status === "pending";
 
-  document.getElementById("me-display-name").textContent = user.display_name || "—";
+  const displayNameEl = document.getElementById("me-display-name");
+  if (isPending) {
+    displayNameEl.innerHTML = `<span class="name-with-status"><span class="status-dot status-dot-pending" title="Account pending administrator approval"></span><span>${esc(user.display_name || "—")}</span></span>`;
+  } else {
+    displayNameEl.textContent = user.display_name || "—";
+  }
   document.getElementById("me-email").textContent = user.email || "—";
   document.getElementById("me-role").textContent = `${user.role_label || `L${user.access_level}`} (Level ${user.access_level})`;
   document.getElementById("me-org-name").textContent = org.org_name || "—";
@@ -56,8 +61,9 @@ function renderProfile(me) {
       try {
         const latest = await apiFetch("/api/auth/me");
         if (latest.user.status === "active") {
-          showFeedback("Account approved! Redirecting to Classroom...", "success");
-          window.location.href = "/classroom";
+          renderTopbar("me", latest.user, latest.org, { canGenerateMaterial: Boolean(latest.can_generate_material) });
+          renderProfile(latest);
+          showFeedback("Account approved! Your workspaces are now unlocked.", "success");
           return;
         }
         renderProfile(latest);
@@ -91,6 +97,7 @@ function renderProfile(me) {
       <a href="/classroom" class="btn btn-primary">Open Classroom</a>
       <a href="/repositories" class="btn btn-secondary">Repositories</a>
       <a href="/research" class="btn btn-secondary">Research</a>
+      ${me.can_generate_material ? `<a href="/generate-material" class="btn btn-secondary">Generate Material</a>` : ""}
       ${Number(user.access_level) === 1 ? `<a href="/admin" class="btn btn-secondary">Admin Settings</a>` : ""}
     `;
   }

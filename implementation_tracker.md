@@ -1,7 +1,7 @@
 # AODLF Implementation Tracker
 
-> **Last Updated:** 06 December 2026
-> **Version:** v0.4.2
+> **Last Updated:** 07 December 2026
+> **Version:** v0.4.3
 > **Purpose:** Authoritative reference document for the current state of implementation. Intended for developer reference, agent context, and future modification anchoring. Complements `README.md`.
 
 ---
@@ -30,7 +30,7 @@ AODLF (Automated Open-Domain Learning Framework) is a server-hosted, multi-user 
 - **Classroom Mode** — Course-scoped AI assistance grounded strictly in uploaded classroom materials and linked repositories, paired with Main Channel posts (with optional AI drafting), member moderation, and inline source citations (`[Source: <filename>, <page/section>]`).
 - **Research Mode** — Open-domain inquiry persisted per user and workspace, augmented with direct file uploads, linked Repositories, episodic RAG recall, and optional **Web Search MCP** grounding.
 
-**Architectural Pillars (v0.4.2):**
+**Architectural Pillars (v0.4.3):**
 - **Single Server-Side Software**: Browsers connect over localhost/Tailscale (`127.0.0.1` by default) via REST + SSE to FastAPI; all LLM APIs, local model endpoints, RAG indexing, RBAC auth, and MCP stdio subprocesses remain strictly server-side.
 - **4-Tier RBAC + Root CLI Control**: `Root (L0)` CLI-only -> `Admin (L1)` -> `Teacher/Lead (L2)` -> `Student/Member (L3)`, with invites, suspension lockscreen, non-destructive deletion + explicit purge, and unified `web` + `root_cli` audit logging.
 - **Classrooms, Repositories & Index-Once `ScopedRAGPool`**: Shared classroom/repository materials are chunked and embedded once into scope SQLite stores (`data/rag_classrooms/*.db`, `data/rag_repos/*.db`) and queried at inference time with per-user visibility filtering (`visible` / `hidden`).
@@ -62,7 +62,7 @@ AODLF/
 │   └── rag_repos/                           # Shared index-once Repository RAG SQLite DBs
 │
 ├── server/
-│   ├── __init__.py                          # Version declaration (__version__ = "0.4.2")
+│   ├── __init__.py                          # Version declaration (__version__ = "0.4.3")
 │   ├── cli.py                               # Global CLI entrypoints (`aodlf`, `aodlf-stop`)
 │   ├── root_ctl.py                          # Level 0 Root Admin CLI (including `server` lifecycle subcommand)
 │   ├── api/
@@ -137,7 +137,7 @@ AODLF/
 | Module              | File(s)                                        | Status   | Responsibility                                                                                                                                                              |
 | ------------------- | ---------------------------------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Server Entry        | `main.py`, `run.bat`, `run.sh`                 | Complete | Uvicorn launcher bound to `127.0.0.1` / `AODLF_HOST:AODLF_PORT` with automatic Tailscale Funnel lifecycle management (start on boot, stop on shutdown).                     |
-| Version             | `server/__init__.py`                           | Complete | `__version__ = "0.4.2"` synced across FastAPI & `/health`                                                                                                                   |
+| Version             | `server/__init__.py`                           | Complete | `__version__ = "0.4.3"` synced across FastAPI & `/health`                                                                                                                   |
 | Root CLI            | `server/root_ctl.py`                           | Complete | Level 0 Root operations (`init-org`, user lifecycle, purge, ping, audit, SQLite backup)                                                                                     |
 | Database            | `server/db/database.py`                        | Complete | Thread-safe WAL SQLite store for org, users, invites, workspaces, classrooms, repos, tree-branched chats/messages, attachments, MCP settings, audit logs                    |
 | Auth & Security     | `server/auth/*.py`                             | Complete | PBKDF2 hashing, JWT tokens, suspension & RBAC dependencies, SMTP/console notifications                                                                                      |
@@ -213,7 +213,7 @@ Run directly on the server host (`python -m server.root_ctl <command>`):
 ## 7. API Endpoints & Web Routes
 
 - **Web Pages**: `/` (`302` redirect), `/login`, `/me`, `/suspended`, `/classroom`, `/research`, `/repositories`, `/admin`, `/health`
-- **Auth**: `GET /api/auth/org`, `GET /api/auth/invite/{token}`, `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/auth/me`, `POST /api/auth/logout`
+- **Auth**: `GET /api/auth/org`, `GET /api/auth/invite/{token}`, `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/auth/me`, `POST /api/auth/me/dismiss-notice`, `POST /api/auth/logout`
 - **Workspaces**: `GET/POST /api/workspaces`, `PATCH/DELETE /api/workspaces/{workspace_id}`
 - **Classrooms**: `GET/POST /api/classrooms`, `POST /api/classrooms/join`, `GET/PATCH/DELETE /api/classrooms/{classroom_id}`, `PATCH /api/classrooms/{id}/workspace`, `POST/PATCH/DELETE /api/classrooms/{id}/members*`, `GET/POST/PATCH/DELETE /api/classrooms/{id}/posts*`, `POST /api/classrooms/{id}/posts/ai-draft`, `GET/POST/PATCH/DELETE /api/classrooms/{id}/attachments*`, `GET/POST/DELETE /api/classrooms/{id}/repositories*`
 - **Repositories**: `GET/POST /api/repositories`, `GET/PATCH/DELETE /api/repositories/{repo_id}`, `POST/DELETE /api/repositories/{repo_id}/permissions*`, `GET/POST/PATCH/DELETE /api/repositories/{repo_id}/attachments*`
@@ -244,10 +244,22 @@ Managed via `.env` and `EnvManager` (`server/config/env_manager.py`):
 
 ## 10. Resolved Caveats & Known Gaps vs. Vision
 
+### Resolved In v0.4.3
+- **Generate Material Workspace (`/generate-material`) & Course Material Tab**: Added AI material generation (`assignment`, `quiz`, `flashcards`, `revision_notes`) from classroom uploads, linked repositories, and optional draft uploads; scrollable source picker (repositories first, then independent files); generation activity log with single-material multi-tab pop-up editor; Classroom **Course Material** tab (hidden from members when no visible materials exist) with PDF rendering via `fpdf2` for generated assignments/revision notes, assignment submissions & numeric grading, single-attempt MCQ quizzes with owner manual override & result release gating, and flash card tiles with animated Hide/Unhide.
+- **Pedagogical Safeguards, Notifications, Sorting & Bug Fixes**: Strengthened `CLASSROOM_MODE_SYSTEM_ADDENDUM` against direct-answer spoonfeeding and unreleased assessment leaks; added classroom unread badge counts (`unread_count` + `mark_classroom_seen`); added A–Z default sorting + sort/ownership filters on Classrooms and Repositories; fixed `HybridVectorStore.clear_documents`, invited user immediate `'active'` status, separate local invite URL/token logging (`data/invites_log.json`), deferred multi-file delete confirmation in Conversation File Menu, sectioned Classroom conversation file picker, reactive upload/visibility/delete controls, and cleaner `/me` and repository navigation.
+- **Tailscale Funnel Public URL Reporting**: `aodlf start -d` / `main.py -d` captures and prints the `tailscale funnel` command output and resolved public HTTPS Funnel URL (`public_url` persisted in `data/server.pid.json` and shown in `aodlf status`).
+- **In-Mode Browser Back/Forward Navigation (`popstate`)**: Wired `popstate` listeners across Classroom, Research, Repositories, and Admin pages so browser Back/Forward arrows update DOM views seamlessly without refreshing.
+- **Default `/me` Landing & Strict `/suspended` Access Gating**: `/` and post-auth redirects now land on `/me`; `/suspended` verifies active suspension state (redirecting non-suspended authenticated users to `/me` and unauthenticated visitors to `/login`) and removes all logos/icons from the suspended screen. Pending accounts use a yellow status dot against the user's name instead of a pending logo.
+- **One-Time Dismissible Monitoring Notice**: Added `users.monitoring_notice_seen` + `POST /api/auth/me/dismiss-notice` so the monitoring banner appears once upon first active registration/login after approval and remains dismissed after clicking `✕`.
+- **Classroom Sidebar, Centered `+` Icon & Interactive AI Notice Drafting**: Removed sidebar `+ Classroom` button, grouped `+ Workspace` and `+ Chat` below `"Independent Conversations"`, fixed `+ Create Classroom` / `+ Create Repository` SVG `+` centering, and upgraded `POST /api/classrooms/{id}/posts/ai-draft` to always use the simplest generative model, generate both `title` and `draft`, and keep the modal open (`Generate Draft` -> `Please wait...` -> preview -> `Continue`).
+- **Redesigned Chat Composer, Multi-File Dropdown & Unified File Manager Modal**: Expanded prompt textarea above a unified bottom toolbar (red/green provider connection dot with hover label, provider/model dropdowns, `📎 Files ▾`, `📚 Upload to RAG`, `📦 Link Repo`, Web Search, Send/Stop); removed the redundant header `RAG` button; added multi-file `attachment_ids` support, a 6-recent-files dropdown with filled/empty selection boxes + delete `✕` + always-visible `Open file menu`, and a File Manager modal with filled/empty Attach & immutable-grayed RAG selection boxes + `Apply changes`.
+- **Hover Pop-Ups, Right-Click Context Menus & Halftone Backdrop Fix**: Added descriptive hover tooltips and custom context menus (`showContextMenu`) on chats, workspaces, classrooms, repositories, messages, posts, and files (preserving native browser right-click elsewhere), and replaced tiled `repeat-x` halftone CSS with non-overlapping radial-masked `cover` sizing.
+
 ### Resolved In v0.4.2
 - **Phase 1 — ChromaDB Vector Store Migration**: Migrated `HybridVectorStore` (`server/rag/vector_store.py`) from SQLite to `chromadb.PersistentClient` with `BM25Okapi` hybrid ranking and `include=["documents", "metadatas", "embeddings"]` retrieval.
 - **Phase 2 — In-Process Semantic Router & Confidence-Based Fallback**: Added `SemanticRouterService` (`server/routing/semantic_router.py`) classifying intents (`casual_chat`, `classroom_rag`, `deep_research`, `code_reasoning`, `multimodal_vision`) via `EmbeddingEngine`, with an explicit **Guaranteed Fallback Path** (`confidence < ROUTER_CONFIDENCE_THRESHOLD`) that defaults to the Heavy RAG + Complex pipeline and logs low-confidence events.
 - **Phase 3 — `/me` Profile Page & Pending Status Gating**: Added `/me` (`web/me.html`, `web/js/page-me.js`) and `ACCOUNT_PENDING` (`403`) backend/frontend gating (`get_current_user` vs `get_current_user_allow_pending`), locking `pending` users to `/me` until approved by an administrator.
+- **Self-Hosted Web Assets (`web/assets/`) & Light/Dark Theme**: Added subsetted WOFF2 variable fonts (`Plus Jakarta Sans`, `JetBrains Mono` with OFL licenses), multi-size `favicon.ico` + `apple-touch-icon.png`, Light/Dark logo & mode icons, and halftone grid backdrop texture (`web/assets/ATTRIBUTION.md`), served with `/favicon.ico`.
 - **Detached Server Mode & Global CLI (`aodlf`, `aodlf-stop`)**: Added `server/core/process_manager.py`, `server/cli.py`, `pyproject.toml`, `main.py` lifecycle actions (`-d`/`--detach`, `stop`, `status`, `restart`, `logs`), `stop.bat`/`stop.sh`, and `python -m server.root_ctl server ...` with PID/create_time tracking (`data/server.pid.json`) and clean child-tree termination.
 
 ### Resolved In v0.4.1

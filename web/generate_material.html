@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Generate Material — AODLF</title>
+  <link rel="icon" href="/favicon.ico" sizes="any" />
+  <link rel="icon" type="image/png" href="/static/assets/icons/light-logo-512.png" media="(prefers-color-scheme: light)" />
+  <link rel="icon" type="image/png" href="/static/assets/icons/dark-logo-512.png" media="(prefers-color-scheme: dark)" />
+  <link rel="apple-touch-icon" href="/static/assets/apple-touch-icon.png" />
+  <script>(function(){try{var t=localStorage.getItem("aodlf_theme");if(t!=="light"&&t!=="dark"){t=window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";}document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+  <link rel="stylesheet" href="/static/css/app.css?v=0.4.3" />
+</head>
+<body>
+  <section class="app-shell">
+    <header id="app-topbar" class="topbar"></header>
+    <div id="monitoring-banner" class="monitoring-bar hidden"></div>
+
+    <main class="repos-layout gm-page-layout">
+      <div class="classrooms-topbar" style="max-width:1040px;margin:0 auto 16px;">
+        <div>
+          <h2 style="margin:0;">Generate Material</h2>
+          <div class="small muted">Index classroom &amp; repository resources into RAG and generate assignments, quizzes, flash cards, or revision notes.</div>
+        </div>
+        <div class="row-actions">
+          <button type="button" id="gm-view-log-btn" class="btn btn-secondary">View Log</button>
+        </div>
+      </div>
+
+      <div id="gm-status-banner" class="alert alert-info hidden" style="max-width:1040px;margin:0 auto 14px;"></div>
+
+      <div class="card" style="max-width:1040px;margin:0 auto 18px;">
+        <div class="stack-form">
+          <label>
+            <span>1. Select Classroom (Required First)</span>
+            <select id="gm-classroom-select">
+              <option value="">— Select an eligible classroom —</option>
+            </select>
+          </label>
+        </div>
+      </div>
+
+      <div id="gm-workspace-form-wrap" class="card hidden" style="max-width:1040px;margin:0 auto 18px;">
+        <form id="gm-generate-form" class="stack-form">
+          <div>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">
+              <strong>2. Select Source Files (Repositories first, then Independent Files)</strong>
+              <div class="row-actions">
+                <button type="button" id="gm-select-all-btn" class="btn btn-secondary btn-sm">Select All</button>
+                <button type="button" id="gm-clear-all-btn" class="btn btn-secondary btn-sm">Clear</button>
+              </div>
+            </div>
+            <div id="gm-source-picker" class="source-file-picker">
+              <div class="small muted">Select a classroom above to load files.</div>
+            </div>
+          </div>
+
+          <div class="admin-section" style="margin:4px 0 0;padding:12px;">
+            <label style="margin:0;">
+              <span>Optional Draft / Reference Upload(s) (e.g. existing quiz questions or answer key to process)</span>
+              <input type="file" id="gm-extra-files" multiple
+                accept=".pdf,.docx,.txt,.md,.json,.csv,.py,.html,.js,.ts,.c,.cpp,.rs,.go,.yaml,.yml,.png,.jpg,.jpeg,.webp,.bmp,.gif,.tiff" />
+            </label>
+            <div id="gm-extra-files-list" class="small muted" style="margin-top:6px;"></div>
+          </div>
+
+          <div class="gm-controls-grid">
+            <label>
+              <span>Practice Material Type</span>
+              <select id="gm-type-select" required>
+                <option value="assignment">Assignment</option>
+                <option value="quiz">Quiz (MCQ)</option>
+                <option value="flashcards">Flash Cards</option>
+                <option value="revision_notes">Revision Notes</option>
+              </select>
+            </label>
+            <label>
+              <span>AI Provider</span>
+              <select id="gm-provider-select"></select>
+            </label>
+            <label>
+              <span>Model</span>
+              <select id="gm-model-select">
+                <option value="">Auto (Best Available)</option>
+              </select>
+            </label>
+            <label id="gm-max-q-wrap" class="hidden">
+              <span>Max Quiz Questions</span>
+              <input type="number" id="gm-max-questions" min="1" max="50" value="10" />
+            </label>
+            <label id="gm-max-marks-wrap">
+              <span>Max Marks (Optional)</span>
+              <input type="number" id="gm-max-marks" min="0" step="any" placeholder="e.g. 100" />
+            </label>
+          </div>
+
+          <label>
+            <span>Title (Optional)</span>
+            <input type="text" id="gm-title-input" placeholder="Leave blank to let AI generate a title" />
+          </label>
+
+          <label>
+            <span>Extra Instructions for AI</span>
+            <textarea id="gm-instructions" rows="3" placeholder="e.g. Turn the attached draft into a 10-question quiz with an answer key, focus on Chapter 3, or include 'Both b. and d.' style choices..."></textarea>
+          </label>
+
+          <div class="row-actions" style="justify-content:flex-end;">
+            <button type="submit" id="gm-submit-btn" class="btn btn-primary">✨ Generate Material</button>
+          </div>
+        </form>
+      </div>
+
+      <div id="gm-result-section" class="card hidden" style="max-width:1040px;margin:0 auto 32px;"></div>
+    </main>
+  </section>
+  <script type="module" src="/static/js/page-generate-material.js?v=0.4.3"></script>
+</body>
+</html>

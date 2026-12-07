@@ -347,6 +347,37 @@ class HybridVectorStore:
         """Clears all session episodic memory."""
         self._episodic_items.clear()
 
+    def clear_documents(
+        self,
+        doc_ids: Optional[List[str]] = None,
+        delete_persistent: bool = False,
+    ) -> None:
+        """Clears indexed documents from RAM cache and optionally deletes persistent ChromaDB collections."""
+        if doc_ids is not None:
+            for did in doc_ids:
+                if not did:
+                    continue
+                self._doc_chunks_cache.pop(did, None)
+                if delete_persistent:
+                    try:
+                        self.client.delete_collection(name=f"scope_{did}")
+                    except Exception:
+                        pass
+            return
+
+        self._doc_chunks_cache.clear()
+        if delete_persistent:
+            try:
+                for col in self.client.list_collections():
+                    col_name = col.name if hasattr(col, "name") else str(col)
+                    if col_name.startswith("scope_"):
+                        try:
+                            self.client.delete_collection(name=col_name)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
     def reset_all(self) -> None:
         """Wipes everything (ephemeral + persistent)."""
         self.clear_episodic()

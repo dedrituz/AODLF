@@ -1,5 +1,5 @@
-import { apiFetch } from "./api.js";
-import { esc, renameChatWithDuplicatePrompt, showConfirmModal, showFormModal } from "./shell.js";
+import { apiFetch } from "./api.js?v=0.4.3";
+import { esc, formatDisplayDate, renameChatWithDuplicatePrompt, showConfirmModal, showContextMenu, showFormModal } from "./shell.js?v=0.4.3";
 
 export function initWorkspaceModule({
   onSelectChat,
@@ -32,7 +32,7 @@ export function initWorkspaceModule({
 
   function updateModeControls() {
     if (currentMode === "classroom") {
-      if (newClassroomBtn) newClassroomBtn.classList.remove("hidden");
+      if (newClassroomBtn) newClassroomBtn.classList.add("hidden");
       if (newChatBtn) newChatBtn.textContent = "+ Chat";
       if (sidebarHintEl) {
         sidebarHintEl.textContent = "Workspaces sort your sidebar only; chats stay context-isolated.";
@@ -75,10 +75,11 @@ export function initWorkspaceModule({
     const isClassroom = c.mode === "classroom";
     const modeTag = isClassroom ? "C" : "R";
     const pillClass = isClassroom ? "pill pill-classroom" : "pill pill-research";
+    const hoverInfo = `${c.title} · ${isClassroom ? "Classroom" : "Research"} · Updated ${formatDisplayDate(c.updated_at)} (Right-click for options)`;
     return `
-      <div class="chat-item ${extraClass} ${isActive ? "active" : ""}" data-chat-id="${esc(c.id)}">
-        <span class="${pillClass}" title="${isClassroom ? "Classroom" : "Research"}">${modeTag}</span>
-        <span class="chat-item-title" title="${esc(c.title)}">${esc(c.title)}</span>
+      <div class="chat-item ${extraClass} ${isActive ? "active" : ""}" data-chat-id="${esc(c.id)}" title="${esc(hoverInfo)}">
+        <span class="${pillClass}" title="${isClassroom ? "Classroom Mode" : "Research Mode"}">${modeTag}</span>
+        <span class="chat-item-title">${esc(c.title)}</span>
         <span class="chat-item-actions">
           <button type="button" class="icon-btn" data-rename-chat="${esc(c.id)}" data-chat-title="${esc(c.title)}" title="Rename chat">✎</button>
           <button type="button" class="icon-btn" data-dup-chat="${esc(c.id)}" title="Duplicate chat">⧉</button>
@@ -94,15 +95,20 @@ export function initWorkspaceModule({
     if (hasActiveChat) expandedClassrooms.add(cr.id);
     const isExpanded = expandedClassrooms.has(cr.id);
     const caret = isExpanded ? "▾" : "▸";
+    const crHover = `${cr.name} (${cr.member_role || "member"}) · ${cr.member_count || 1} members, ${cr.resource_count || 0} resources, ${crChats.length} chats (Right-click for options)`;
+    const unreadCount = Number(cr.unread_count || 0);
+    const notifBadge = unreadCount > 0
+      ? `<span class="notif-badge" title="${unreadCount} new item(s) since your last visit">${unreadCount}</span>`
+      : "";
     return `
       <div class="classroom-block ${extraClass}">
-        <div class="classroom-row ${isActive ? "active" : ""}" data-open-cr="${esc(cr.id)}">
+        <div class="classroom-row ${isActive ? "active" : ""}" data-open-cr="${esc(cr.id)}" title="${esc(crHover)}">
           ${crChats.length
             ? `<button type="button" class="icon-btn classroom-toggle-btn" data-toggle-cr="${esc(cr.id)}" title="Toggle classroom chats (${crChats.length})">${caret}</button>`
             : `<span class="classroom-toggle-spacer"></span>`}
-          <span class="chat-item-title" title="${esc(cr.name)}">🏫 ${esc(cr.name)}</span>
+          <span class="chat-item-title">${esc(cr.name)}${notifBadge}</span>
           <span style="display:inline-flex;align-items:center;gap:2px;">
-            ${crChats.length ? `<span class="small muted">${crChats.length}</span>` : ""}
+            ${crChats.length ? `<span class="small muted" title="${crChats.length} chat(s) in this classroom">${crChats.length}</span>` : ""}
             <button type="button" class="icon-btn" data-add-cr-chat="${esc(cr.id)}" title="New chat in classroom">+</button>
           </span>
         </div>
@@ -222,17 +228,25 @@ export function initWorkspaceModule({
     const convTitle = currentMode === "classroom" ? "Independent Conversations" : "Conversations";
     html += `<div class="sidebar-section">`;
     html += `<div class="sidebar-section-title"><span>${convTitle}</span></div>`;
+    if (currentMode === "classroom") {
+      html += `
+        <div class="sidebar-inline-actions">
+          <button type="button" id="sidebar-inline-ws-btn" class="btn btn-secondary btn-sm" title="Create a sidebar workspace folder to organize classrooms and chats">+ Workspace</button>
+          <button type="button" id="sidebar-inline-chat-btn" class="btn btn-primary btn-sm" title="Start a new independent Classroom-mode conversation">+ Chat</button>
+        </div>
+      `;
+    }
 
     // All workspaces pinned at the top of this section above all unassigned conversations
     workspaces.forEach((ws) => {
       const wsChats = chatsByWs.get(ws.id) || [];
       html += `
         <div class="ws-folder">
-          <div class="workspace-header">
+          <div class="workspace-header" data-ws-header="${esc(ws.id)}" data-ws-name="${esc(ws.name)}" title="Workspace '${esc(ws.name)}' (${wsChats.length} chat${wsChats.length === 1 ? "" : "s"} — Right-click for options)">
             <span>📁 ${esc(ws.name)}</span>
             <span>
               <button type="button" class="icon-btn" data-add-ws-chat="${esc(ws.id)}" title="New chat in workspace">+</button>
-              <button type="button" class="icon-btn" data-rename-ws="${esc(ws.id)}" data-ws-name="${esc(ws.name)}" title="Rename">✎</button>
+              <button type="button" class="icon-btn" data-rename-ws="${esc(ws.id)}" data-ws-name="${esc(ws.name)}" title="Rename workspace">✎</button>
               <button type="button" class="icon-btn" data-del-ws="${esc(ws.id)}" title="Delete workspace">✕</button>
             </span>
           </div>
@@ -260,6 +274,15 @@ export function initWorkspaceModule({
       });
     }
 
+    const inlineWsBtn = document.getElementById("sidebar-inline-ws-btn");
+    if (inlineWsBtn) {
+      inlineWsBtn.addEventListener("click", promptCreateWorkspace);
+    }
+    const inlineChatBtn = document.getElementById("sidebar-inline-chat-btn");
+    if (inlineChatBtn) {
+      inlineChatBtn.addEventListener("click", () => createChat());
+    }
+
     treeEl.querySelectorAll("[data-toggle-cr]").forEach((btn) => {
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
@@ -280,12 +303,41 @@ export function initWorkspaceModule({
       });
     });
 
+    const chatById = new Map(chats.map((c) => [c.id, c]));
+    const crById = new Map(classrooms.map((cr) => [cr.id, cr]));
+
     treeEl.querySelectorAll("[data-open-cr]").forEach((el) => {
       el.addEventListener("click", (e) => {
         if (e.target.closest("[data-add-cr-chat]") || e.target.closest("[data-toggle-cr]")) return;
         const crId = el.dataset.openCr;
         setActiveSelection({ chatId: null, classroomId: crId });
         if (onSelectClassroom) onSelectClassroom(crId);
+      });
+      el.addEventListener("contextmenu", (e) => {
+        const crId = el.dataset.openCr;
+        const cr = crById.get(crId);
+        const items = [
+          {
+            label: "Open Classroom",
+            onClick: () => {
+              setActiveSelection({ chatId: null, classroomId: crId });
+              if (onSelectClassroom) onSelectClassroom(crId);
+            },
+          },
+          {
+            label: "New Classroom Chat",
+            icon: "+",
+            onClick: () => createChat({ classroomId: crId }),
+          },
+        ];
+        if (cr && cr.join_code) {
+          items.push({
+            label: `Copy Join Code (${cr.join_code})`,
+            icon: "📋",
+            onClick: () => navigator.clipboard?.writeText(cr.join_code).catch(() => {}),
+          });
+        }
+        showContextMenu(e, items);
       });
     });
 
@@ -302,6 +354,109 @@ export function initWorkspaceModule({
         const cid = el.dataset.chatId;
         setActiveSelection({ chatId: cid, classroomId: null });
         onSelectChat(cid);
+      });
+      el.addEventListener("contextmenu", (e) => {
+        const cid = el.dataset.chatId;
+        const chatObj = chatById.get(cid);
+        showContextMenu(e, [
+          {
+            label: "Open Conversation",
+            icon: "💬",
+            onClick: () => {
+              setActiveSelection({ chatId: cid, classroomId: null });
+              onSelectChat(cid);
+            },
+          },
+          {
+            label: "Rename",
+            icon: "✎",
+            onClick: async () => {
+              const updated = await renameChatWithDuplicatePrompt(cid, (chatObj && chatObj.title) || "");
+              if (!updated) return;
+              await refresh();
+              if (onChatRenamed) onChatRenamed(updated);
+            },
+          },
+          {
+            label: "Duplicate",
+            icon: "⧉",
+            onClick: async () => {
+              const dup = await apiFetch(`/api/chats/${encodeURIComponent(cid)}/duplicate`, { method: "POST" });
+              setActiveSelection({ chatId: dup.id, classroomId: null });
+              await refresh();
+              onSelectChat(dup.id);
+            },
+          },
+          { separator: true },
+          {
+            label: "Delete Conversation",
+            icon: "🗑",
+            danger: true,
+            onClick: async () => {
+              const ok = await showConfirmModal({
+                title: "Delete Chat",
+                message: "Delete this chat and its indexed RAG history?",
+                confirmLabel: "Delete",
+                danger: true,
+              });
+              if (!ok) return;
+              await apiFetch(`/api/chats/${encodeURIComponent(cid)}`, { method: "DELETE" });
+              if (activeChatId === cid) {
+                activeChatId = null;
+                onSelectChat(null);
+              }
+              await refresh();
+            },
+          },
+        ]);
+      });
+    });
+
+    treeEl.querySelectorAll("[data-ws-header]").forEach((el) => {
+      el.addEventListener("contextmenu", (e) => {
+        const wsId = el.dataset.wsHeader;
+        const wsName = el.dataset.wsName || "";
+        showContextMenu(e, [
+          {
+            label: "New Chat in Workspace",
+            icon: "+",
+            onClick: () => createChat({ workspaceId: wsId }),
+          },
+          {
+            label: "Rename Workspace",
+            icon: "✎",
+            onClick: async () => {
+              const res = await showFormModal({
+                title: "Rename Workspace",
+                submitLabel: "Rename",
+                fields: [{ name: "name", label: "Workspace Name", value: wsName, required: true }],
+              });
+              if (!res || !res.name.trim()) return;
+              await apiFetch(`/api/workspaces/${encodeURIComponent(wsId)}`, {
+                method: "PATCH",
+                body: JSON.stringify({ name: res.name.trim() }),
+              });
+              await refresh();
+            },
+          },
+          { separator: true },
+          {
+            label: "Delete Workspace",
+            icon: "🗑",
+            danger: true,
+            onClick: async () => {
+              const ok = await showConfirmModal({
+                title: "Delete Workspace",
+                message: "Delete this workspace folder? (Items inside become unassigned.)",
+                confirmLabel: "Delete",
+                danger: true,
+              });
+              if (!ok) return;
+              await apiFetch(`/api/workspaces/${encodeURIComponent(wsId)}`, { method: "DELETE" });
+              await refresh();
+            },
+          },
+        ]);
       });
     });
 
@@ -399,6 +554,20 @@ export function initWorkspaceModule({
     onSelectChat(created.id);
   }
 
+  async function promptCreateWorkspace() {
+    const res = await showFormModal({
+      title: "Create Workspace",
+      submitLabel: "Create Workspace",
+      fields: [{ name: "name", label: "Workspace Name", required: true, placeholder: "e.g. Fall Semester" }],
+    });
+    if (!res || !res.name.trim()) return;
+    await apiFetch("/api/workspaces", {
+      method: "POST",
+      body: JSON.stringify({ name: res.name.trim() }),
+    });
+    await refresh();
+  }
+
   if (newClassroomBtn) {
     newClassroomBtn.addEventListener("click", () => {
       if (onCreateClassroomClick) onCreateClassroomClick(workspaces);
@@ -410,19 +579,7 @@ export function initWorkspaceModule({
   }
 
   if (newWsBtn) {
-    newWsBtn.addEventListener("click", async () => {
-      const res = await showFormModal({
-        title: "Create Workspace",
-        submitLabel: "Create Workspace",
-        fields: [{ name: "name", label: "Workspace Name", required: true, placeholder: "e.g. Fall Semester" }],
-      });
-      if (!res || !res.name.trim()) return;
-      await apiFetch("/api/workspaces", {
-        method: "POST",
-        body: JSON.stringify({ name: res.name.trim() }),
-      });
-      await refresh();
-    });
+    newWsBtn.addEventListener("click", promptCreateWorkspace);
   }
 
   return {

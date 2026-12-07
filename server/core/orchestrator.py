@@ -660,6 +660,7 @@ class BackendOrchestrator:
         user_input: str,
         user_status: str = "active",
         attached_file_path: Optional[str] = None,
+        attached_file_paths: Optional[List[str]] = None,
         confirm_low_density_ocr: Optional[bool] = None,
         low_density_callback: Optional[LowDensityCallback] = None,
         extra_rag_contexts: Optional[List[AnnotatedContextObject]] = None,
@@ -686,9 +687,13 @@ class BackendOrchestrator:
 
         # 1. Detect & Validate File Attachments
         paths_to_check: List[str] = []
-        if attached_file_path:
+        if attached_file_paths:
+            for p in attached_file_paths:
+                if p and p not in paths_to_check:
+                    paths_to_check.append(p)
+        if attached_file_path and attached_file_path not in paths_to_check:
             paths_to_check.append(attached_file_path)
-        else:
+        if not paths_to_check:
             paths_to_check.extend(self.extract_file_paths(user_input))
 
         # --- Admin Approval Check for Pending Users ---

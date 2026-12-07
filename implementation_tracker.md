@@ -79,6 +79,8 @@ AODLF/
 │   │   ├── orchestrator.py                  # BackendOrchestrator: 9-stage multimodal/RAG/delegation SSE pipeline
 │   │   ├── context_manager.py               # Working memory, cumulative compaction, episodic recall, image projection
 │   │   ├── background_tasks.py              # Concurrent auto-title (turn 1) & predictive follow-up suggestions
+│   │   ├── material_generator.py            # AI Course Material generator (assignments, quizzes, flash cards, revision notes)
+│   │   ├── pdf_renderer.py                  # fpdf2 Markdown-to-PDF renderer for generated assignments & revision notes
 │   │   └── process_manager.py               # Detached server startup, PID/create_time verification & clean shutdown
 │   ├── db/
 │   │   └── database.py                      # SQLite WAL database manager (users, invites, classrooms, repos, chats, audit)
@@ -118,16 +120,17 @@ AODLF/
     ├── classroom.html                       # Classroom Hub, channel posts/resources/repos/members & chat (/classroom)
     ├── repositories.html                    # Shared resource repositories CRUD & ACL management (/repositories)
     ├── research.html                        # Research conversations workspace & chat composer (/research)
+    ├── generate_material.html               # AI Course Material generation workspace & log viewer (/generate-material)
     ├── admin.html                           # Admin dashboard: Users, Invites, Cleanup, Models/MCP Ping, Audit (/admin)
     └── js/
         ├── api.js                           # JWT storage, fetch wrapper, 401/403 redirect handling, AbortSignal SSE client
         ├── shell.js                         # Topbar, monitoring banner, custom modals, XSS-safe Markdown & Copy bindings
         ├── workspace.js                     # Sidebar tree: Recent Chats (<=7), Workspace folders, Unassigned items
-        ├── classroom.js                     # Classroom Hub cards, detail tabs, AI draft, resource visibility, repo linking
+        ├── classroom.js                     # Classroom Hub cards, detail tabs, Course Material tab, AI draft, resource visibility, repo linking
         ├── repositories.js                  # Repositories list/detail manager, uploads, visibility, ACL sharing
-        ├── chat.js                          # Chat stream controller, Stop/Cancel, provider status, uploads, Web Search toggle, chips
+        ├── chat.js                          # Chat stream controller, Stop/Cancel, provider status, sectioned file menu, Web Search toggle, chips
         ├── admin.js                         # Admin panels (Users, Invites, Cleanup, Server Providers + MCP Ping, Audit Logs)
-        └── page-*.js                        # Per-page bootstrap entrypoints (login, suspended, classroom, repositories, research, admin)
+        └── page-*.js                        # Per-page bootstrap entrypoints (login, suspended, classroom, repositories, research, generate-material, admin)
 ```
 
 ---
@@ -212,12 +215,13 @@ Run directly on the server host (`python -m server.root_ctl <command>`):
 
 ## 7. API Endpoints & Web Routes
 
-- **Web Pages**: `/` (`302` redirect), `/login`, `/me`, `/suspended`, `/classroom`, `/research`, `/repositories`, `/admin`, `/health`
+- **Web Pages**: `/` (`302` redirect), `/login`, `/me`, `/suspended`, `/classroom`, `/research`, `/repositories`, `/generate-material`, `/admin`, `/health`
 - **Auth**: `GET /api/auth/org`, `GET /api/auth/invite/{token}`, `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/auth/me`, `POST /api/auth/me/dismiss-notice`, `POST /api/auth/logout`
 - **Workspaces**: `GET/POST /api/workspaces`, `PATCH/DELETE /api/workspaces/{workspace_id}`
 - **Classrooms**: `GET/POST /api/classrooms`, `POST /api/classrooms/join`, `GET/PATCH/DELETE /api/classrooms/{classroom_id}`, `PATCH /api/classrooms/{id}/workspace`, `POST/PATCH/DELETE /api/classrooms/{id}/members*`, `GET/POST/PATCH/DELETE /api/classrooms/{id}/posts*`, `POST /api/classrooms/{id}/posts/ai-draft`, `GET/POST/PATCH/DELETE /api/classrooms/{id}/attachments*`, `GET/POST/DELETE /api/classrooms/{id}/repositories*`
+- **Course Materials, Submissions & Quizzes**: `GET /api/materials/eligible-classrooms`, `GET /api/materials/classrooms/{id}/sources`, `POST /api/materials/generate`, `GET /api/materials/logs`, `GET /api/classrooms/{id}/materials`, `POST /api/classrooms/{id}/materials/upload`, `GET/PATCH/DELETE /api/materials/{id}`, `GET /api/materials/{id}/download`, `GET/POST /api/materials/{id}/submissions`, `GET /api/materials/{id}/submissions/{sid}/download`, `PATCH /api/materials/{id}/submissions/{sid}/grade`, `POST /api/materials/{id}/quiz/submit`, `GET /api/materials/{id}/quiz/attempts`, `PATCH /api/materials/{id}/quiz/attempts/{aid}/grade`, `PATCH /api/materials/{id}/quiz/release`
 - **Repositories**: `GET/POST /api/repositories`, `GET/PATCH/DELETE /api/repositories/{repo_id}`, `POST/DELETE /api/repositories/{repo_id}/permissions*`, `GET/POST/PATCH/DELETE /api/repositories/{repo_id}/attachments*`
-- **Chats, Branching, Files, RAG & SSE**: `GET/POST /api/chats`, `GET/PATCH/DELETE /api/chats/{chat_id}`, `PATCH /api/chats/{chat_id}/branches/select`, `DELETE /api/chats/{chat_id}/messages/{message_id}`, `POST /api/chats/{chat_id}/fork`, `POST /api/chats/{chat_id}/duplicate`, `GET/POST/DELETE /api/chats/{chat_id}/repositories*`, `GET/POST/DELETE /api/chats/{chat_id}/attachments*`, `POST /api/chats/{chat_id}/stream`, `GET /api/chats/{chat_id}/rag/status`, `POST /api/chats/{chat_id}/rag/ingest`, `POST /api/chats/{chat_id}/compact`, `GET/POST /api/chats/{chat_id}/images*`
+- **Chats, Branching, Files, RAG & SSE**: `GET/POST /api/chats`, `GET/PATCH/DELETE /api/chats/{chat_id}`, `PATCH /api/chats/{chat_id}/branches/select`, `DELETE /api/chats/{chat_id}/messages/{message_id}`, `POST /api/chats/{chat_id}/fork`, `POST /api/chats/{chat_id}/duplicate`, `GET/POST/DELETE /api/chats/{chat_id}/repositories*`, `GET/POST/DELETE /api/chats/{chat_id}/attachments*`, `GET /api/chats/{chat_id}/available-files`, `POST /api/chats/{chat_id}/stream`, `GET /api/chats/{chat_id}/rag/status`, `POST /api/chats/{chat_id}/rag/ingest`, `POST /api/chats/{chat_id}/compact`, `GET/POST /api/chats/{chat_id}/images*`
 - **Providers & MCP**: `GET /api/providers`, `GET /api/models`, `GET /api/specs`, `GET /api/mcp/servers`, `POST /api/mcp/servers/{server_id}/tools/{tool_name}`
 - **Admin (`L1`)**: `GET/POST/PATCH/DELETE /api/admin/users*`, `POST /api/admin/users/{id}/suspend|unsuspend`, `GET/POST/DELETE /api/admin/invites*`, `GET /api/admin/cleanup/deleted-users`, `POST /api/admin/cleanup/purge`, `GET /api/admin/org-settings`, `POST/DELETE /api/admin/config/api-key*`, `POST /api/admin/config/default-provider`, `POST /api/admin/ping-model`, `POST /api/admin/mcp/{server_id}/ping`, `GET /api/admin/audit-logs`
 
@@ -229,7 +233,7 @@ Core dependencies in `requirements.txt`:
 - **Web & Streaming**: `fastapi`, `uvicorn`, `sse-starlette`, `python-multipart`, `pydantic`, `PyJWT`
 - **HTTP & CLI**: `httpx`, `rich`
 - **MCP & Web Search**: `mcp` (2.x), `ddgs`, `beautifulsoup4`, `lxml`
-- **Documents, OCR & ML/Vector**: `numpy`, `pypdf`, `pypdfium2`, `python-docx`, `PIL`, `cv2`, `easyocr`, `pytesseract`, `paddleocr`, `paddlepaddle`, `psutil`, `torch`
+- **Documents, PDF, OCR & ML/Vector**: `numpy`, `fpdf2`, `pypdf`, `pypdfium2`, `python-docx`, `PIL`, `cv2`, `easyocr`, `pytesseract`, `paddleocr`, `paddlepaddle`, `psutil`, `torch`
 
 ---
 

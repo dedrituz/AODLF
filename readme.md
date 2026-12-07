@@ -133,11 +133,12 @@ Open `http://127.0.0.1:22489` in your browser (sign in at `/login`; Swagger API 
 
 ## Server Pages & Key API Endpoints (`v0.4.3`)
 
-- **Web Pages**: `/` (`302` → `/me`, or `/?invite=...` → `/login?invite=...`), `/login`, `/me`, `/suspended` (strictly gated), `/classroom`, `/repositories`, `/research`, `/admin`
+- **Web Pages**: `/` (`302` → `/me`, or `/?invite=...` → `/login?invite=...`), `/login`, `/me`, `/suspended` (strictly gated), `/classroom`, `/repositories`, `/research`, `/generate-material`, `/admin`
 - **Health & Auth**: `/health` (`{"status": "online", "framework": "AODLF", "version": "0.4.3"}`), `/api/auth/org`, `/api/auth/invite/{token}`, `/api/auth/register`, `/api/auth/login`, `/api/auth/me`, `/api/auth/me/dismiss-notice`, `/api/auth/logout`
-- **Workspaces & Classrooms**: `/api/workspaces/*`, `/api/classrooms/*` (join by code, members, posts + AI draft, visible/hidden attachments, linked repositories)
+- **Workspaces & Classrooms**: `/api/workspaces/*`, `/api/classrooms/*` (join by code, members, posts + AI draft, visible/hidden attachments, linked repositories, Course Material tab)
+- **Course Materials, Submissions & Quizzes**: `/api/materials/eligible-classrooms`, `/api/materials/classrooms/{id}/sources`, `/api/materials/generate`, `/api/materials/logs`, `/api/classrooms/{id}/materials*`, `/api/materials/{id}*` (download as `fpdf2` PDF or original file, assignment submissions & numeric grading, single-attempt MCQ quizzes with manual override & result release)
 - **Repositories**: `/api/repositories/*` (CRUD, `owner`/`edit`/`view` ACLs, visible/hidden attachments)
-- **Chats, Branching, RAG & Streaming**: `/api/chats/*`, `PATCH /api/chats/{id}/branches/select`, `DELETE /api/chats/{id}/messages/{mid}`, `POST /api/chats/{id}/fork`, `POST /api/chats/{id}/duplicate`, `/api/chats/{id}/repositories`, `/api/chats/{id}/attachments`, `/api/chats/{id}/rag/status`, `/api/chats/{id}/rag/ingest`, `/api/chats/{id}/compact`, `/api/chats/{id}/images`, `POST /api/chats/{id}/stream` (6-event SSE with disconnect cancellation, branching turns, & Admin-gated native MCP tool calling)
+- **Chats, Branching, RAG & Streaming**: `/api/chats/*`, `PATCH /api/chats/{id}/branches/select`, `DELETE /api/chats/{id}/messages/{mid}`, `POST /api/chats/{id}/fork`, `POST /api/chats/{id}/duplicate`, `/api/chats/{id}/repositories`, `/api/chats/{id}/attachments`, `/api/chats/{id}/available-files`, `/api/chats/{id}/rag/status`, `/api/chats/{id}/rag/ingest`, `/api/chats/{id}/compact`, `/api/chats/{id}/images`, `POST /api/chats/{id}/stream` (6-event SSE with disconnect cancellation, branching turns, & Admin-gated native MCP tool calling)
 - **Providers & Models**: `GET /api/providers`, `GET /api/models`, `GET /api/specs`
 - **MCP**: `GET /api/mcp/servers`, `POST /api/mcp/servers/{server_id}/tools/{tool_name}`, `POST /api/admin/mcp/{server_id}/ping`
 - **Admin**: `/api/admin/users/*`, `/api/admin/invites/*`, `/api/admin/cleanup/*`, `/api/admin/org-settings`, `POST/DELETE /api/admin/config/api-key`, `POST /api/admin/config/default-provider`, `POST /api/admin/ping-model`, `GET /api/admin/audit-logs`
@@ -220,6 +221,6 @@ For complete module details and design notes, see [`IMPLEMENTATION_TRACKER.md`](
 | Frontend UI | Multi-page HTML + CSS + Vanilla ES Modules (`fetch` / SSE) |
 | Streaming & HTTP | `sse-starlette` + `httpx` (async) |
 | MCP Runtime | `mcp` 2.x (`MCPServer` / `ClientSession` stdio) + `ddgs` + `beautifulsoup4` |
-| Hybrid RAG Search | SQLite + NumPy (Dense Cosine + Okapi BM25 + RRF) |
+| Hybrid RAG Search | ChromaDB + NumPy + `rank_bm25` (Dense Cosine + Okapi BM25 + RRF) |
 | Embeddings | Ollama `/api/embed` -> OpenAI `text-embedding-3-small` -> Local 512-d Hash |
-| Multimodal & OCR | Pillow, OpenCV, `pypdf`, `pypdfium2`, `python-docx`, EasyOCR / Pytesseract |
+| Multimodal, PDF & OCR | `fpdf2`, Pillow, OpenCV, `pypdf`, `pypdfium2`, `python-docx`, EasyOCR / Pytesseract |
